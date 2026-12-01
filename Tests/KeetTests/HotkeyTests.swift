@@ -21,6 +21,7 @@ struct HotkeyTests {
 
     @Test @MainActor func normalPressAndRelease() {
         let monitor = HotkeyMonitor(choice: .leftOption)
+        monitor.mayDictate = { true }
         var presses = 0, releases = 0
         monitor.onPress = { presses += 1 }
         monitor.onRelease = { releases += 1 }
@@ -30,8 +31,27 @@ struct HotkeyTests {
         #expect(releases == 1)
     }
 
+    @Test @MainActor func functionKeyWatchRequiresAnObservedPressBeforeRecoveringRelease() async throws {
+        let watch = ReleaseWatch()
+        var samples = 0
+        var releaseSamples: [Int] = []
+
+        watch.start(requireObservedDown: true, isDown: {
+            samples += 1
+            // Quartz misses the press at first, then sees it held and finally released.
+            return samples == 3
+        }, onMissedRelease: {
+            releaseSamples.append(samples)
+        })
+        defer { watch.stop() }
+
+        try await Task.sleep(for: .seconds(1.25))
+        #expect(releaseSamples == [4])
+    }
+
     @Test @MainActor func releaseCanBeRecoveredFromAnotherModifierEvent() {
         let monitor = HotkeyMonitor(choice: .leftOption)
+        monitor.mayDictate = { true }
         var releases = 0
         monitor.onRelease = { releases += 1 }
         monitor.handle(.flagsChanged, flags(0x80120))
@@ -45,6 +65,7 @@ struct HotkeyTests {
 
     @Test @MainActor func shortcutCancelsOnlyOnceAndDoesNotDeliver() {
         let monitor = HotkeyMonitor(choice: .leftOption)
+        monitor.mayDictate = { true }
         var cancels = 0, releases = 0
         monitor.onCancel = { _ in cancels += 1 }
         monitor.onRelease = { releases += 1 }
@@ -59,6 +80,7 @@ struct HotkeyTests {
 
     @Test @MainActor func oppositeOptionDoesNotStartDictation() {
         let monitor = HotkeyMonitor(choice: .leftOption)
+        monitor.mayDictate = { true }
         var presses = 0
         monitor.onPress = { presses += 1 }
         monitor.handle(.flagsChanged, flags(0x80140, code: 61))

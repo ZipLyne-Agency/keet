@@ -78,14 +78,22 @@ enum FunctionKey: Int, CaseIterable {
 /// stops it. This catches that within a quarter second of letting go.
 final class ReleaseWatch {
     private var timer: Timer?
+    private var observedDown = false
 
     deinit { stop() }
 
-    func start(isDown: @escaping () -> Bool, onMissedRelease: @escaping () -> Void) {
+    func start(requireObservedDown: Bool = false, isDown: @escaping () -> Bool,
+               onMissedRelease: @escaping () -> Void) {
         stop()
+        observedDown = !requireObservedDown || isDown()
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
-            guard !isDown() else { return }
-            self?.stop()
+            guard let self else { return }
+            if isDown() {
+                self.observedDown = true
+                return
+            }
+            guard self.observedDown else { return }
+            self.stop()
             onMissedRelease()
         }
         // Common modes, so it still fires while a menu is open.
@@ -174,8 +182,15 @@ final class FunctionKeyHotkey {
             held = true
             onPress()
             guard let key else { return }
+            // Carbon can deliver a hotkey press while Quartz reports the key up
+            // throughout the hold. Trust Carbon's release unless polling has seen it down.
+            let code = CGKeyCode(key.rawValue)
             releaseWatch.start(
-                isDown: { CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(key.rawValue)) },
+                requireObservedDown: true,
+                isDown: {
+                    CGEventSource.keyState(.combinedSessionState, key: code)
+                        || CGEventSource.keyState(.hidSystemState, key: code)
+                },
                 onMissedRelease: { [weak self] in
                     log.error("\(key.title, privacy: .public) is up but its release never arrived; ending the dictation")
                     self?.handle(pressed: false)
