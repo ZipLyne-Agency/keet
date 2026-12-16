@@ -106,7 +106,8 @@ public final class HebrewTranscriber: @unchecked Sendable {
     /// Transcribes 16 kHz mono samples. Whisper invents words for very short or empty
     /// audio, so anything under `minimumSeconds` comes back empty.
     public func transcribe(_ samples: [Float], minimumSeconds: Double = 0.3) async throws -> String {
-        guard Double(samples.count) >= Double(Transcriber.sampleRate) * minimumSeconds else { return "" }
+        guard Double(samples.count) >= Double(Transcriber.sampleRate) * minimumSeconds,
+              Transcriber.hasSignal(samples) else { return "" }
         return try await run { [self] in
             guard let context else { throw HebrewError.notLoaded }
             var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)

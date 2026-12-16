@@ -3,7 +3,7 @@ import ApplicationServices
 
 /// Finds out whether a text field has focus and puts text into it.
 final class TextInserter {
-    enum Target {
+    enum Target: Equatable, Sendable {
         /// A text field, text view, web input, or terminal has focus.
         case editable(needsLeadingSpace: Bool)
         /// Focus is somewhere that can't take text (desktop, a list, a button).
@@ -15,7 +15,6 @@ final class TextInserter {
     /// Marks the paste keystrokes Keet posts so its own keyboard hook can tell them apart.
     static let syntheticEventTag: Int64 = 0x4B45_4554
 
-    private let systemWide = AXUIElementCreateSystemWide()
     private var primedPIDs = Set<pid_t>()
     private let accessibilityQueue = DispatchQueue(label: "keet.accessibility", qos: .utility)
     private let pasteboard: NSPasteboard
@@ -41,15 +40,12 @@ final class TextInserter {
         "com.github.wez.wezterm", "org.alacritty", "net.kovidgoyal.kitty",
     ]
 
-    /// What focus looked like at the last `currentTarget()`, for the log. Never text.
-    private(set) var lastFocus = ""
-
     private var activationObserver: NSObjectProtocol?
 
     init(pasteboard: NSPasteboard = .general, postPaste: @escaping () -> Void = TextInserter.postPasteKeystroke) {
         self.pasteboard = pasteboard
         self.postPaste = postPaste
-        AXUIElementSetMessagingTimeout(systemWide, 0.25)
+        guard pasteboard === NSPasteboard.general else { return }
         activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -78,27 +74,50 @@ final class TextInserter {
         }
     }
 
-    func currentTarget() -> Target {
-        guard let app = NSWorkspace.shared.frontmostApplication else {
-            lastFocus = "no frontmost app"
-            return .unknown
+    /// An unresponsive host must not stall the keyboard run loop. Capture the
+    /// destination on the main actor and check it again after the AX round trip.
+    @MainActor
+    func targetForDelivery(expectedPID: pid_t?) async -> Target {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              expectedPID == nil || expectedPID == app.processIdentifier else { return .notEditable }
+        let pid = app.processIdentifier
+        let bundle = app.bundleIdentifier ?? "?"
+        let result: Target = await withCheckedContinuation { continuation in
+            accessibilityQueue.async {
+                continuation.resume(returning: Self.currentTarget(pid: pid, bundleID: bundle))
+            }
         }
-        let bundleID = app.bundleIdentifier ?? "?"
-        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        return Self.validated(result, expected: pid,
+                              frontmost: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                              secure: SecureInput.isOn && SecureInput.holderPID() == pid)
+    }
+
+    static func validated(_ result: Target, expected: pid_t, frontmost: pid_t?, secure: Bool) -> Target {
+        guard frontmost == expected, !secure else { return .notEditable }
+        return result
+    }
+
+    private static func currentTarget(pid: pid_t, bundleID: String) -> Target {
+        let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.25)
 
         var focused: CFTypeRef?
         var err = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused)
         if err != .success {
+            let systemWide = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(systemWide, 0.1)
             err = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focused)
         }
         guard err == .success, let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else {
-            lastFocus = "\(bundleID), no focused element (\(err.rawValue))"
             if Self.terminalBundleIDs.contains(bundleID) { return .editable(needsLeadingSpace: false) }
             // Finder with nothing selected and similar cases answer "no value": nothing to type into.
             return err == .noValue ? .notEditable : .unknown
         }
-        return classify(focused as! AXUIElement, bundleID: bundleID)
+        let element = focused as! AXUIElement
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(element, &owner) == .success, owner == pid else { return .notEditable }
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        return classify(element, bundleID: bundleID)
     }
 
     /// Whether the cursor is in a password field. nil when the focused app doesn't say.
@@ -110,17 +129,18 @@ final class TextInserter {
         guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let element = focused as! AXUIElement
-        return stringAttribute(element, kAXSubroleAttribute) == kAXSecureTextFieldSubrole
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        return Self.stringAttribute(element, kAXSubroleAttribute).map { $0 == kAXSecureTextFieldSubrole }
     }
 
     /// Whether this focused element takes typing.
-    func classify(_ element: AXUIElement, bundleID: String) -> Target {
+    static func classify(_ element: AXUIElement, bundleID: String) -> Target {
+        if stringAttribute(element, kAXSubroleAttribute) == kAXSecureTextFieldSubrole { return .notEditable }
         let names = attributeNames(element)
         let role = stringAttribute(element, kAXRoleAttribute) ?? ""
         // Chrome, Electron apps (Orca, Codex, Cursor, Slack) and Safari tag their
         // elements with DOM attributes.
         let isWeb = names.contains("AXDOMClassList") || names.contains("AXDOMIdentifier") || role == "AXWebArea"
-        lastFocus = "\(bundleID), \(role.isEmpty ? "no role" : role)\(isWeb ? " (web)" : "")"
 
         if Self.textRoles.contains(role) {
             return .editable(needsLeadingSpace: needsLeadingSpace(element))
@@ -189,27 +209,31 @@ final class TextInserter {
 
         postPaste()
 
-        let work = DispatchWorkItem { [self] in
-            guard clipboardChange == ourChange else { return }
-            defer {
-                savedClipboard = nil
-                clipboardChange = nil
-                restoreWork = nil
-            }
-            // If something else was copied in the meantime, leave it alone.
-            guard pasteboard.changeCount == ourChange else { return }
-            pasteboard.clearContents()
-            let saved = savedClipboard ?? []
-            guard !saved.isEmpty else { return }
-            let items = saved.map { pairs -> NSPasteboardItem in
-                let restored = NSPasteboardItem()
-                for (type, data) in pairs { restored.setData(data, forType: type) }
-                return restored
-            }
-            pasteboard.writeObjects(items)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.clipboardChange == ourChange else { return }
+            self.restoreClipboard()
         }
         restoreWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    func restoreClipboard() {
+        guard let ourChange = clipboardChange else { return }
+        restoreWork?.cancel()
+        defer {
+            savedClipboard = nil
+            clipboardChange = nil
+            restoreWork = nil
+        }
+        guard pasteboard.changeCount == ourChange else { return }
+        pasteboard.clearContents()
+        guard let savedClipboard, !savedClipboard.isEmpty else { return }
+        let items = savedClipboard.map { pairs -> NSPasteboardItem in
+            let restored = NSPasteboardItem()
+            for (type, data) in pairs { restored.setData(data, forType: type) }
+            return restored
+        }
+        pasteboard.writeObjects(items)
     }
 
     private static func postPasteKeystroke() {
@@ -224,6 +248,20 @@ final class TextInserter {
         up?.post(tap: .cghidEventTap)
     }
 
+    /// A transcript card is a persistent copy, even when we also try
+    /// Command-V in an app whose accessibility state is unknown.
+    func copyTranscript(_ text: String, alsoPaste: Bool = false) -> Bool {
+        guard !text.isEmpty else { return false }
+        restoreWork?.cancel()
+        restoreWork = nil
+        savedClipboard = nil
+        clipboardChange = nil
+        pasteboard.clearContents()
+        guard pasteboard.setString(text, forType: .string) else { return false }
+        if alsoPaste { postPaste() }
+        return true
+    }
+
     static func copyToClipboard(_ text: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -231,7 +269,7 @@ final class TextInserter {
 
     // MARK: - Accessibility helpers
 
-    private func stringAttribute(_ element: AXUIElement, _ name: String) -> String? {
+    private static func stringAttribute(_ element: AXUIElement, _ name: String) -> String? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value as? String
@@ -241,7 +279,7 @@ final class TextInserter {
     /// through AXEditableAncestor; elsewhere the attribute isn't advertised. Only
     /// advertised attributes count: some apps (Finder) answer queries for attributes
     /// they don't list.
-    private func isInEditableRegion(_ element: AXUIElement, _ names: Set<String>) -> Bool {
+    private static func isInEditableRegion(_ element: AXUIElement, _ names: Set<String>) -> Bool {
         if names.contains("AXEditableAncestor") {
             var ancestor: CFTypeRef?
             if AXUIElementCopyAttributeValue(element, "AXEditableAncestor" as CFString, &ancestor) == .success,
@@ -259,7 +297,7 @@ final class TextInserter {
         return false
     }
 
-    private func attributeNames(_ element: AXUIElement) -> Set<String> {
+    private static func attributeNames(_ element: AXUIElement) -> Set<String> {
         var names: CFArray?
         guard AXUIElementCopyAttributeNames(element, &names) == .success else { return [] }
         return Set((names as? [String]) ?? [])
@@ -267,7 +305,7 @@ final class TextInserter {
 
     /// True when the caret sits right after a word or punctuation, so the dictated
     /// text needs a space in front of it.
-    private func needsLeadingSpace(_ element: AXUIElement) -> Bool {
+    private static func needsLeadingSpace(_ element: AXUIElement) -> Bool {
         var rangeValue: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeValue) == .success,
               let rangeValue, CFGetTypeID(rangeValue) == AXValueGetTypeID() else { return false }

@@ -79,9 +79,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
             recentMenu.addItem(disabled("Nothing yet"))
         } else {
             recentMenu.addItem(disabled("Click to copy"))
-            for (index, entry) in entries.prefix(12).enumerated() {
+            for entry in entries.prefix(12) {
                 let row = action(Self.truncate(entry.text), #selector(copyRecent(_:)))
-                row.tag = index
+                row.representedObject = entry.id
                 row.toolTip = entry.text
                 recentMenu.addItem(row)
             }
@@ -162,9 +162,9 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc private func copyRecent(_ sender: NSMenuItem) {
-        let entries = controller.history.entries
-        guard entries.indices.contains(sender.tag) else { return }
-        TextInserter.copyToClipboard(entries[sender.tag].text)
+        guard let id = sender.representedObject as? UUID,
+              let entry = controller.history.entries.first(where: { $0.id == id }) else { return }
+        TextInserter.copyToClipboard(entry.text)
     }
 
     @objc private func copyLast() {
@@ -194,7 +194,7 @@ final class StatusMenu: NSObject, NSMenuDelegate {
     }
 
     @objc private func retryModel() {
-        Task { await controller.loadModel() }
+        controller.loadModel()
     }
 
     @objc private func openAccessibility() {

@@ -299,7 +299,7 @@ private struct HeaderBar: View {
     }
 
     private var todayWords: Int {
-        history.entries.filter { Calendar.current.isDateInToday($0.date) }.reduce(0) { $0 + $1.words }
+        history.summary().words
     }
 
     private func label(_ key: String, _ value: String, _ color: Color) -> some View {
@@ -425,7 +425,7 @@ private struct SystemPanel: View {
                     big(today.count, "DICTATIONS")
                 }
                 .padding(.horizontal, 14).padding(.top, 10)
-                KV(key: "ALL TIME", value: "\(history.entries.reduce(0) { $0 + $1.words }.formatted()) WORDS", color: Term.amber)
+                KV(key: "ALL TIME", value: "\(history.totalWords.formatted()) WORDS", color: Term.amber)
                     .padding(.horizontal, 14).padding(.vertical, 10)
             }
         }
@@ -436,8 +436,8 @@ private struct SystemPanel: View {
     private var recent: [Double] {
         Array(history.entries.lazy.filter { $0.latencyMs > 0 }.prefix(40).map { Double($0.latencyMs) }.reversed())
     }
-    private var today: [Dictation] { history.entries.filter { Calendar.current.isDateInToday($0.date) } }
-    private var todayWords: Int { today.reduce(0) { $0 + $1.words } }
+    private var today: (count: Int, words: Int) { history.summary() }
+    private var todayWords: Int { today.words }
     private var cleanupText: String {
         guard controller.aiCleanup else { return "OFF" }
         return controller.cleanupAvailability == .ready ? "APPLE ON DEVICE" : "UNAVAILABLE"
@@ -472,29 +472,11 @@ private struct TranscriptFeed: View {
     @State private var query = ""
     @State private var confirmClear = false
 
-    private var filtered: [Dictation] {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return history.entries }
-        return history.entries.filter {
-            $0.text.localizedCaseInsensitiveContains(q) || ($0.appName ?? "").localizedCaseInsensitiveContains(q)
-        }
-    }
-
-    private var days: [(day: Date, items: [Dictation])] {
-        var groups: [(Date, [Dictation])] = []
-        for entry in filtered {
-            let day = Calendar.current.startOfDay(for: entry.date)
-            if let last = groups.last, last.0 == day {
-                groups[groups.count - 1].1.append(entry)
-            } else {
-                groups.append((day, [entry]))
-            }
-        }
-        return groups
-    }
+    private var days: [HistoryStore.Day] { history.groups(matching: query) }
 
     var body: some View {
-        VStack(spacing: 0) {
+        let days = self.days
+        return VStack(spacing: 0) {
             SectionHeader(title: "LIVE TRANSCRIPT FEED", trailing: AnyView(HStack(spacing: 6) {
                 TermButton(title: "EXPORT", color: Term.dim, help: "Save the dictations shown to a text file", action: export)
                 TermButton(title: "CLEAR", color: Term.dim, help: "Delete every dictation") { confirmClear = true }
@@ -507,7 +489,7 @@ private struct TranscriptFeed: View {
                 LazyVStack(alignment: .leading, spacing: 8, pinnedViews: [.sectionHeaders]) {
                     if history.entries.isEmpty {
                         EmptyFeed(choice: controller.hotkeyChoice)
-                    } else if filtered.isEmpty {
+                    } else if days.isEmpty {
                         Text("NO MATCHES FOR \u{201C}\(query.uppercased())\u{201D}").font(.termSmall).foregroundStyle(Term.dim)
                             .frame(maxWidth: .infinity).padding(.top, 40)
                     }
@@ -517,7 +499,7 @@ private struct TranscriptFeed: View {
                                 FeedCard(entry: entry, controller: controller) { history.delete(entry.id) }
                             }
                         } header: {
-                            DayRule(day: group.day, words: group.items.reduce(0) { $0 + $1.words })
+                            DayRule(day: group.day, words: group.words)
                         }
                     }
                 }

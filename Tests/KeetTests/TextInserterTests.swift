@@ -4,6 +4,28 @@ import Testing
 
 @MainActor
 struct TextInserterTests {
+    @Test func secureOrChangedDestinationsFallBackToTheCard() {
+        for target in [TextInserter.Target.unknown, .editable(needsLeadingSpace: true)] {
+            #expect(TextInserter.validated(target, expected: 12, frontmost: 12, secure: false) == target)
+            #expect(TextInserter.validated(target, expected: 12, frontmost: 13, secure: false) == .notEditable)
+            #expect(TextInserter.validated(target, expected: 12, frontmost: nil, secure: false) == .notEditable)
+            #expect(TextInserter.validated(target, expected: 12, frontmost: 12, secure: true) == .notEditable)
+        }
+    }
+
+    @Test func quitDuringPasteRestoresClipboardImmediatelyAndOnlyOnce() {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("Before", forType: .string)
+        let inserter = TextInserter(pasteboard: board, postPaste: {})
+        inserter.paste("שלום")
+        inserter.restoreClipboard()
+        #expect(board.string(forType: .string) == "Before")
+        let restored = board.changeCount
+        inserter.restoreClipboard()
+        #expect(board.changeCount == restored)
+    }
+
     @Test func overlappingPastesRestoreTheOriginalClipboard() async throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
@@ -34,5 +56,38 @@ struct TextInserterTests {
         board.setString("Something copied by the user", forType: .string)
         try await Task.sleep(for: .milliseconds(650))
         #expect(board.string(forType: .string) == "Something copied by the user")
+    }
+
+    @Test func cardCopySurvivesPendingRestoreAndTheNextNormalPaste() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("Before", forType: .string)
+        var posted: [String] = []
+        let inserter = TextInserter(pasteboard: board) { posted.append(board.string(forType: .string) ?? "") }
+        inserter.paste("First")
+        #expect(inserter.copyTranscript("שלום"))
+        try await Task.sleep(for: .milliseconds(650))
+        #expect(board.string(forType: .string) == "שלום")
+        #expect(posted == ["First"])
+        #expect(inserter.copyTranscript("Fallback", alsoPaste: true))
+        #expect(posted == ["First", "Fallback"])
+        inserter.restoreClipboard()
+        #expect(board.string(forType: .string) == "Fallback")
+        inserter.paste("Normal")
+        inserter.restoreClipboard()
+        #expect(board.string(forType: .string) == "Fallback")
+    }
+
+    @Test func cardUsesLowerLeftAndPillStaysCenteredOnEachDisplay() {
+        for frame in [NSRect(x: 0, y: 80, width: 1440, height: 790),
+                      NSRect(x: -1920, y: -540, width: 1850, height: 1024)] {
+            let size = NSSize(width: 432, height: 260)
+            let card = OverlayController.origin(in: frame, size: size, interactive: true)
+            #expect(card.x == frame.minX)
+            #expect(card.y == frame.minY + 6)
+            #expect(frame.contains(NSRect(origin: card, size: size)))
+            let pill = OverlayController.origin(in: frame, size: size, interactive: false)
+            #expect(pill.x + size.width / 2 == frame.midX)
+        }
     }
 }

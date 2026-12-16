@@ -19,7 +19,20 @@ import KeetCore
 //                                           and text; a dir with picks.tsv (file, seconds,
 //                                           reference) also gets a word error rate
 
-func now() -> Double { CFAbsoluteTimeGetCurrent() }
+func now() -> Double { ProcessInfo.processInfo.systemUptime }
+
+/// Identical room noise across revisions, with alternate seeds for validation.
+struct RoomNoise: RandomNumberGenerator {
+    var state = UInt64(ProcessInfo.processInfo.environment["KEET_NOISE_SEED"] ?? "") ?? 42
+    mutating func next() -> UInt64 {
+        state &+= 0x9e3779b97f4a7c15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xbf58476d1ce4e5b9
+        z = (z ^ (z >> 27)) &* 0x94d049bb133111eb
+        return z ^ (z >> 31)
+    }
+}
+var room = RoomNoise()
 func ms(_ t: Double) -> String { String(format: "%.0f ms", t * 1000) }
 
 func normalizeWords(_ s: String) -> [String] {
@@ -134,7 +147,7 @@ case "lastword":
     let variants: [(String, Int, Int)] = [
         ("cut+0 pad0", 0, 0), ("cut+0 pad150", 0, 150), ("cut+0 pad300", 0, 300), ("cut+0 pad500", 0, 500),
         ("cut-40 pad0", -40, 0), ("cut-40 pad300", -40, 300),
-        ("cut+80 pad0", 80, 0),
+        ("cut+80 pad0", 80, 0), ("cut+0 auto", 0, -1), ("cut-40 auto", -40, -1),
     ]
     var hits = [String: Int]()
     var wordErrors = [String: Int]()
@@ -152,7 +165,7 @@ case "lastword":
             let end = min(samples.count, max(0, speechEnd + offset * 16))
             let clip = Array(samples[0..<end])
             let start = now()
-            let text = try await transcriber.transcribe(clip, trailingPadMs: pad)
+            let text = try await transcriber.transcribe(clip, trailingPadMs: pad < 0 ? nil : pad)
             let elapsed = now() - start
             let got = normalizeWords(text)
             let ok = got.last == expectedWords.last
@@ -177,7 +190,9 @@ case "tail":
     let wavs = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         .filter { $0.pathExtension == "wav" }
         .sorted { $0.lastPathComponent < $1.lastPathComponent }
-    let policy = TailPolicy()
+    var policy = TailPolicy()
+    if let minimum = Int(ProcessInfo.processInfo.environment["KEET_MIN_TAIL_MS"] ?? ""),
+       (0...policy.maximumMs).contains(minimum) { policy.minimumMs = minimum }
     var tails: [Int] = []
     var lastWordKept = 0
     for wav in wavs {
@@ -190,13 +205,13 @@ case "tail":
         probe.consume(clip)
         let loud = probe.peakDb - 40
         let speechEnd = ((probe.framesDb.lastIndex { $0 >= loud } ?? 0) + 1) * 160
-        for i in clip.indices { clip[i] += Float.random(in: -noiseAmp...noiseAmp) }
-        let release = speechEnd - 640  // 40 ms early
+        for i in clip.indices { clip[i] += Float.random(in: -noiseAmp...noiseAmp, using: &room) }
+        let release = max(0, speechEnd - 640)  // 40 ms early
         var tracker = EnergyTracker(sampleRate: 16_000)
         tracker.consume(Array(clip[0..<release]))
         var elapsed = 0
         var position = release
-        while !policy.shouldStop(elapsedMs: elapsed, trailingQuietMs: tracker.trailingQuietMs) {
+        while position + 160 <= clip.count, !policy.shouldStop(elapsedMs: elapsed, tracker: tracker) {
             tracker.consume(Array(clip[position..<(position + 160)]))
             position += 160
             elapsed += 10
@@ -207,6 +222,7 @@ case "tail":
         tails.append(elapsed)
         print("\(wav.lastPathComponent): tail \(elapsed) ms (speech ended \((speechEnd - release) / 16) ms after release), noise \(Int(tracker.noiseFloorDb)) dB, threshold \(Int(tracker.speechThresholdDb)) dB, last word \(kept ? "kept" : "LOST"): \(text)")
     }
+    guard !tails.isEmpty else { print("No .wav clips found"); exit(2) }
     tails.sort()
     print("\nroom noise \(Int(noiseDb)) dB: last word kept \(lastWordKept)/\(wavs.count), tail median \(tails[tails.count / 2]) ms, max \(tails.last ?? 0) ms")
 
@@ -243,7 +259,7 @@ case "noise":
             let clipPeak = clip.map(abs).max() ?? 1
             let scale = pow(10, peak / 20) / clipPeak
             clip = [Float](repeating: 0, count: 3200) + clip.map { $0 * scale } + [Float](repeating: 0, count: 3200)
-            for i in clip.indices { clip[i] += Float.random(in: -noiseAmp...noiseAmp) }
+            for i in clip.indices { clip[i] += Float.random(in: -noiseAmp...noiseAmp, using: &room) }
             let boost = pow(10, Float(-3) / 20) / (clip.map(abs).max() ?? 1)
             let raw = norm(try await transcriber.transcribe(clip))
             let boosted = norm(try await transcriber.transcribe(clip.map { $0 * boost }))
@@ -277,7 +293,8 @@ case "vocab":
     let t0 = now()
     try await transcriber.setVocabulary(words)
     print("dictionary of \(words.count) words loaded in \(ms(now() - t0))")
-    _ = try await transcriber.transcribe(try transcriber.loadAudioFile(wavs[0]))  // warm the word spotter
+    guard let first = wavs.first else { print("No .wav clips found"); exit(2) }
+    _ = try await transcriber.transcribe(try transcriber.loadAudioFile(first))  // warm the word spotter
     for (i, wav) in wavs.enumerated() {
         let t = now()
         let boosted = try await transcriber.transcribe(try transcriber.loadAudioFile(wav))
@@ -338,7 +355,7 @@ func runCleanup(_ args: [String]) async throws {
         try await Task.sleep(for: .milliseconds(600))
         let result = await cleanup.clean(text, protecting: terms)
         notes[result.note, default: 0] += 1
-        if !result.note.hasPrefix("skipped") { modelMs.append(result.ms) }
+        if !result.note.hasPrefix("skipped"), result.note != "local cleanup" { modelMs.append(result.ms) }
         guard result.changed || result.note.hasPrefix("rejected") || result.note.hasPrefix("model") || result.note == "timed out"
         else { continue }
         print("\n[\(result.ms) ms, \(result.note)]")

@@ -52,7 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Overlay placement checks: show the card without any permissions involved.
         if let demo = ProcessInfo.processInfo.environment["KEET_DEMO_CARD"] {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.controller.overlay.showResult(demo) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.controller.overlay.showResult(demo, note: "No text field selected") }
             return
         }
 
@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Opening Keet again (Finder, Spotlight, Dock) brings up the window.
     func applicationWillTerminate(_ notification: Notification) {
-        controller?.restoreSpeakers()
+        controller?.restoreAfterQuit()
         controller?.history.flush()
         UserDefaults.standard.synchronize()
         // whisper.cpp's Metal backend aborts in its C++ static destructors at exit
@@ -203,7 +203,6 @@ enum MicProbe {
                 let observer = NotificationCenter.default.addObserver(
                     forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil
                 ) { _ in lines.append("  \(ms()) ms: configuration change, engine running \(recorder.engineIsRunning)") }
-                recorder.onInterruption = { lines.append("  \(ms()) ms: interruption callback") }
                 do {
                     try recorder.prepare()
                     lines.append("\(name)\(processing ? " with voice processing" : ""): built on \(recorder.activeDeviceName ?? "?") at \(Int(recorder.sampleRate)) Hz")
@@ -215,7 +214,7 @@ enum MicProbe {
                 }
                 for step in 1...15 {
                     usleep(200_000)
-                    lines.append("  \(step * 200) ms: running \(recorder.engineIsRunning), samples \(recorder.capturedCount)")
+                    lines.append("  \(step * 200) ms: running \(recorder.engineIsRunning), interrupted \(recorder.interrupted), samples \(recorder.capturedCount)")
                 }
                 let samples = recorder.stop()
                 var tracker = EnergyTracker(sampleRate: recorder.sampleRate)
@@ -256,7 +255,6 @@ enum CleanupProbe {
 /// many the Copy card. Prints roles and counts, never text.
 enum FocusProbe {
     static func run(bundleIDs: [String]) {
-        let inserter = TextInserter()
         for bundleID in bundleIDs {
             guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == bundleID }) else {
                 print("\(bundleID): not running")
@@ -273,7 +271,7 @@ enum FocusProbe {
                 AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role)
                 let key = (role as? String) ?? "-"
                 var entry = counts[key] ?? (0, 0)
-                if case .editable = inserter.classify(element, bundleID: bundleID) { entry.paste += 1 } else { entry.card += 1 }
+                if case .editable = TextInserter.classify(element, bundleID: bundleID) { entry.paste += 1 } else { entry.card += 1 }
                 counts[key] = entry
                 var children: CFTypeRef?
                 if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &children) == .success,

@@ -23,10 +23,28 @@ public final class Transcriber: @unchecked Sendable {
     private let converter = AudioConverter()
     private let manager = UnifiedAsrManager()
     private let lock = NSLock()
-    private var ctcModels: CtcModels?
-    /// The Dictionary's word spotter and its words. Keet runs it itself rather than
-    /// through the manager, so it can apply the swaps safely (see VocabularyGuard).
-    private var boosting: (session: VocabularyBoostingSession, words: [VocabularyWord])?
+    private var ctcLoad: Task<CtcModels, Error>?
+    private var vocabularyVersion = 0
+    private var boosting: DictionaryPass?
+
+    private struct DictionaryPass: Sendable {
+        let words: [VocabularyWord]
+        let models: CtcModels
+        let spotter: CtcKeywordSpotter
+        let rescorer: VocabularyRescorer
+        let config: ContextBiasingConstants.VocabSizeConfig
+        let similarity: Float
+
+        // Only the acoustic scores feed ctcTokenRescore. Asking for detections too
+        // searches every dictionary term twice. Compute scores alongside Parakeet.
+        func scores(_ samples: [Float]) async -> DictionaryScores? {
+            if let fast = try? await DictionaryScores.predict(samples, models: models) { return fast }
+            // Support other model layouts without dropping the dictionary.
+            guard let scores = try? await spotter.spotKeywordsWithLogProbs(
+                audioSamples: samples, customVocabulary: CustomVocabularyContext(terms: [])) else { return nil }
+            return DictionaryScores(logProbs: scores.logProbs, frameDuration: scores.frameDuration)
+        }
+    }
 
     public init() {}
 
@@ -67,31 +85,61 @@ public final class Transcriber: @unchecked Sendable {
     /// is replaced only when the audio supports the dictionary word better and
     /// VocabularyGuard agrees the swap is safe.
     public func setVocabulary(_ words: [VocabularyWord]) async throws {
-        if words.isEmpty {
-            lock.withLock { boosting = nil }
-            return
+        try Task.checkCancellation()
+        let (version, task) = lock.withLock { () -> (Int, Task<CtcModels, Error>?) in
+            vocabularyVersion += 1
+            if words.isEmpty {
+                boosting = nil
+                return (vocabularyVersion, nil)
+            }
+            if ctcLoad == nil {
+                ctcLoad = Task {
+                    let directory = CtcModels.defaultCacheDirectory()
+                    return CtcModels.modelsExist(at: directory)
+                        ? try await CtcModels.load(from: directory)
+                        : try await CtcModels.downloadAndLoad()
+                }
+            }
+            return (vocabularyVersion, ctcLoad)
         }
-        if ctcModels == nil {
-            let directory = CtcModels.defaultCacheDirectory()
-            ctcModels = CtcModels.modelsExist(at: directory)
-                ? try await CtcModels.load(from: directory)
-                : try await CtcModels.downloadAndLoad()
+        guard let task else { return }
+        let models: CtcModels
+        do { models = try await task.value }
+        catch {
+            lock.withLock { if ctcLoad == task { ctcLoad = nil } }
+            throw error
         }
-        guard let ctcModels else { return }
-        let context = CustomVocabularyContext(terms: words.map {
-            CustomVocabularyTerm(
-                text: $0.text, aliases: $0.heardAs.isEmpty ? nil : $0.heardAs,
-                minSimilarity: Self.minSimilarity(for: $0.text))
+        try Task.checkCancellation()
+        let directory = CtcModels.defaultCacheDirectory(for: models.variant)
+        let tokenizer = try await CtcTokenizer.load(from: directory)
+        let context = CustomVocabularyContext(terms: words.compactMap { word in
+            let ids = tokenizer.encode(word.text)
+            guard !ids.isEmpty else { return nil }
+            return CustomVocabularyTerm(
+                text: word.text, aliases: word.heardAs.isEmpty ? nil : word.heardAs,
+                ctcTokenIds: ids, minSimilarity: Self.minSimilarity(for: word.text))
         })
-        let session = try await VocabularyBoostingSession(
-            vocabulary: context, ctcModels: ctcModels, config: VocabularyBoostingSession.itnDefaultConfig)
-        lock.withLock { boosting = (session, words) }
+        let spotter = CtcKeywordSpotter(models: models, blankId: models.vocabulary.count)
+        let rescorer = try await VocabularyRescorer.create(
+            spotter: spotter, vocabulary: context, config: VocabularyBoostingSession.itnDefaultConfig,
+            ctcModelDirectory: directory)
+        let config = ContextBiasingConstants.rescorerConfig(forVocabSize: context.terms.count)
+        let pass = DictionaryPass(words: words, models: models, spotter: spotter, rescorer: rescorer, config: config,
+                                  similarity: max(config.minSimilarity, context.minSimilarity))
+        try Task.checkCancellation()
+        lock.withLock { if version == vocabularyVersion { boosting = pass } }
     }
 
     public static var modelIsPresent: Bool {
         requiredFiles.allSatisfy {
             FileManager.default.fileExists(atPath: modelDirectory.appendingPathComponent($0).path)
         }
+    }
+
+    public func warmDictionary() async throws {
+        guard let pass = lock.withLock({ boosting }) else { return }
+        try Task.checkCancellation()
+        _ = await pass.scores(Self.quietPad(ms: 1000))
     }
 
     /// Loads the model from the local cache, downloading it first when it is missing.
@@ -111,39 +159,77 @@ public final class Transcriber: @unchecked Sendable {
         _ = try await manager.transcribe(noise)
     }
 
-    /// Transcribes 16 kHz mono samples. `trailingPadMs` appends near-silence after the
-    /// last sample. Measured on clips cut exactly at the end of the final word, padding
-    /// made no difference (12/12 either way); what loses the last word is audio that
-    /// stops before the word does, which the recorder's tail prevents. So it defaults to 0.
-    public func transcribe(_ samples: [Float], trailingPadMs: Int = Transcriber.defaultTrailingPadMs) async throws -> String {
-        guard samples.count >= Self.sampleRate / 10 else { return "" }
+    /// Short utterances ending on a faint consonant benefit from decoder
+    /// context. Padding is synthetic, with no extra microphone time, and must
+    /// never turn one encoder window into two.
+    public func transcribe(_ samples: [Float], trailingPadMs: Int? = nil) async throws -> String {
+        guard samples.count >= Self.sampleRate / 10, Self.hasSignal(samples) else { return "" }
         var input = samples
-        if trailingPadMs > 0 {
-            input.append(contentsOf: Self.quietPad(ms: trailingPadMs))
+        let padMs = Self.paddingDuration(samples, requested: trailingPadMs)
+        if padMs > 0 {
+            input.append(contentsOf: Self.quietPad(ms: padMs))
         }
-        guard let (session, words) = lock.withLock({ boosting }) else {
+        guard let pass = lock.withLock({ boosting }) else {
             return try await manager.transcribe(input).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let plain = try await manager.transcribeWithTimings(input)
-        guard let rescored = await session.rescore(text: plain.text, tokenTimings: plain.tokenTimings, audioSamples: input),
-              rescored.wasModified
-        else { return plain.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let audio = input
+        async let scores = pass.scores(audio)
+        let plain = try await manager.transcribeWithTimings(audio)
+        let fallback = plain.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plain.tokenTimings.isEmpty, let evidence = await scores, !evidence.logProbs.isEmpty else {
+            return fallback
+        }
+        let rescored = pass.rescorer.ctcTokenRescore(
+            transcript: plain.text, tokenTimings: plain.tokenTimings, logProbs: evidence.logProbs,
+            frameDuration: evidence.frameDuration, cbw: pass.config.cbw, marginSeconds: 0.5,
+            minSimilarity: pass.similarity)
+        guard rescored.wasModified else { return fallback }
         let swaps = rescored.replacements.filter(\.shouldReplace).compactMap { result in
             result.replacementWord.map { VocabularyGuard.Swap(heard: result.originalWord, term: $0) }
         }
-        return VocabularyGuard.apply(swaps, to: plain.text, words: words, isEnglishWord: EnglishWords.contains)
+        return VocabularyGuard.apply(swaps, to: plain.text, words: pass.words, isEnglishWord: EnglishWords.contains)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public static var defaultTrailingPadMs = 0
+    /// Muted devices and digital silence can make a decoder invent words.
+    /// Stop at the first sample above one 16-bit quantization step.
+    static func hasSignal(_ samples: [Float]) -> Bool {
+        samples.contains { abs($0) > 1.0 / 32768 }
+    }
+
+    /// Interim words are replaced by the complete, dictionary-checked final pass.
+    public func preview(_ samples: [Float]) async throws -> String {
+        try Task.checkCancellation()
+        return try await manager.transcribe(samples).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func paddingDuration(_ samples: [Float], requested: Int? = nil) -> Int {
+        let frame = 1280 // FluidAudio Unified's 80 ms encoder frame.
+        let remaining = (15 * sampleRate / frame) * frame - samples.count
+        let duration = requested ?? 300
+        guard duration > 0, duration <= 500, remaining >= duration * (sampleRate / 1000) else { return 0 }
+        if requested == nil {
+            // Leave a natural quiet tail alone. Only supply context to a clip
+            // ending in activity (RMS above -46 dBFS in the final frame).
+            let last = samples.suffix(frame)
+            guard last.reduce(Float(0), { $0 + $1 * $1 }) > Float(last.count) * 0.000025 else { return 0 }
+        }
+        return duration
+    }
 
     /// Near-silent dither rather than exact zeros, so the per-feature mel
     /// normalization never sees a run of log(0).
     static func quietPad(ms: Int) -> [Float] {
-        var pad = [Float](repeating: 0, count: sampleRate * ms / 1000)
-        for i in pad.indices { pad[i] = Float.random(in: -3e-5...3e-5) }
-        return pad
+        Array(dither.prefix(sampleRate * ms / 1000))
     }
+
+    private static let dither: [Float] = {
+        var state: UInt32 = 42
+        return (0..<sampleRate).map { _ in
+            state = state &* 1664525 &+ 1013904223
+            return (Float(state) / Float(UInt32.max) - 0.5) * 6e-5
+        }
+    }()
 
     public func resample(_ samples: [Float], from rate: Double) throws -> [Float] {
         if rate == Double(Self.sampleRate) { return samples }

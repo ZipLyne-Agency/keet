@@ -13,6 +13,7 @@ enum RecordingProbe {
         let engineBuilds: Int
         let idleSamples: Int
         let engineStopped: Bool
+        let direct: Bool
     }
 
     private struct Report: Codable {
@@ -52,7 +53,8 @@ enum RecordingProbe {
                         report.cycles.append(Cycle(prepareMs: preparedMs, startMs: startMs,
                                                    firstAudioMs: first, samples: count, droppedMs: dropped,
                                                    engineBuilds: recorder.engineBuildCount, idleSamples: idleSamples,
-                                                   engineStopped: !recorder.engineIsRunning))
+                                                   engineStopped: !recorder.engineIsRunning,
+                                                   direct: recorder.usesDeviceCapture))
                         if first < 0 { report.errors.append("A microphone start delivered no audio.") }
                         if idleSamples > 0 || recorder.engineIsRunning {
                             report.errors.append("Audio capture continued after stop.")

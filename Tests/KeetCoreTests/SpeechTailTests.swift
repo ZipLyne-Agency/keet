@@ -23,7 +23,7 @@ private func tailStop(_ samples: [Float], releaseMs: Int, policy: TailPolicy = T
     tracker.consume(Array(samples[0..<(releaseMs * 16)]))
     var elapsed = 0
     var position = releaseMs * 16
-    while !policy.shouldStop(elapsedMs: elapsed, trailingQuietMs: tracker.trailingQuietMs),
+    while !policy.shouldStop(elapsedMs: elapsed, tracker: tracker),
           position + 160 <= samples.count {
         tracker.consume(Array(samples[position..<(position + 160)]))
         position += 160
@@ -71,6 +71,35 @@ private func tailStop(_ samples: [Float], releaseMs: Int, policy: TailPolicy = T
     #expect(tracker.noiseFloorDb < -50)
 }
 
+@Test func digitalSilenceDuringDeviceStartupDoesNotHoldTheTailOpen() {
+    let samples = [Float](repeating: 0, count: 1_600)
+        + audio([(-54, 300), (-31, 1_000), (-54, 1_000)])
+    let stop = tailStop(samples, releaseMs: 1_400)
+    #expect(stop - 1_400 <= 180)
+}
+
+@Test func overloadNeverMakesMeterInvalidOrSilent() {
+    var tracker = EnergyTracker(sampleRate: 16_000)
+    tracker.consume([Float](repeating: 0.9, count: 1_600))
+    #expect(tracker.meterLevel.isFinite)
+    #expect(tracker.meterLevel > 0.9)
+}
+
+@Test func paddingOnlyProtectsActiveEndingsInsideOneWindow() {
+    let cutoff = audio([(-20, 1_000)])
+    #expect(Transcriber.paddingDuration(cutoff) == 300)
+    #expect(Transcriber.paddingDuration(cutoff + audio([(-58, 100)])) == 0)
+    #expect(Transcriber.paddingDuration([Float](repeating: 0.25, count: 235_000)) == 0)
+    #expect(Transcriber.paddingDuration([Float](repeating: 0.25, count: 234_560)) == 300)
+}
+
+@Test func mutedInputNeverReachesEitherDecoder() async throws {
+    let silence = [Float](repeating: 0, count: 16_000)
+    #expect(try await Transcriber().transcribe(silence) == "")
+    #expect(try await HebrewTranscriber().transcribe(silence) == "")
+    #expect(Transcriber.hasSignal(audio([(-70, 100)])))
+}
+
 @Test func loneNoiseSpikesDontHoldTheTailOpen() {
     // A quiet microphone: speech only 18 dB over the room, then a room with clicks.
     var segments: [(db: Float, ms: Int)] = [(-56, 100), (-38, 1500)]
@@ -78,4 +107,20 @@ private func tailStop(_ samples: [Float], releaseMs: Int, policy: TailPolicy = T
     let samples = audio(segments)
     let stop = tailStop(samples, releaseMs: 1600)
     #expect(stop - 1600 < TailPolicy().maximumMs)
+}
+
+@Test func clearSpeechFinishesSoonerOnlyAfterReturningToTheRoomFloor() {
+    let clean = audio([(-60, 200), (-25, 800), (-60, 800)])
+    let noisy = audio([(-46, 200), (-25, 800), (-46, 800)])
+    let faint = audio([(-60, 200), (-47, 800), (-60, 800)])
+    #expect(tailStop(clean, releaseMs: 1000) == 1100)
+    #expect(tailStop(noisy, releaseMs: 1000) == 1150)
+    #expect(tailStop(faint, releaseMs: 1000) == 1150)
+}
+
+@Test func belowThresholdFricativeRetainsTheFullMargin() {
+    // The final consonant is too soft to reset the speech detector but
+    // too loud to qualify for early completion.
+    let speech = audio([(-60, 200), (-25, 800), (-54, 130), (-60, 300)])
+    #expect(tailStop(speech, releaseMs: 1000) == 1150)
 }

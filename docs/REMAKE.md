@@ -119,7 +119,9 @@ one-time setup cost.
 Run the signed app's headless lifecycle probe with a stable, connected microphone:
 
 ```bash
-KEET_LATENCY_PROBE="$(agentreel dir --temp recording-check)/latency.json" \
+out="$HOME/Cleanup/keet/$(date +%F)-recording-check"
+mkdir -p "$out"
+KEET_LATENCY_PROBE="$out/latency.json" \
   /Applications/Keet.app/Contents/MacOS/Keet
 ```
 
@@ -129,6 +131,21 @@ engine graph (`engineBuilds` stays at 1), stop capture completely (`idleSamples`
 builds an engine that delivers no audio, then rebuilds it: `silentEngineDetected`
 must be true and `recoverySamples` positive. First-audio timing depends on the
 microphone and system load; compare the same device before and after a change.
+
+A direct capture uses a Core Audio device callback for compatible Float32 built-in
+and USB microphones. The direct flag in the report identifies that path. A failed
+start or silent device falls back to AVAudioEngine. A stopped stream preserves the
+samples already collected. Both paths stop hardware I/O after each recording.
+
+For a headless integration test with both models already cached, generate the
+English samples and one Hebrew clip, then exercise both keys and a private clipboard.
+
+```bash
+scripts/make-test-clips.sh "$out/en"
+mkdir -p "$out/he"
+say -v Carmit -o "$out/he/0.wav" --data-format=LEF32@16000 "שלום לכולם"
+KEET_REPLAY_DIR="$out" swift test --filter ReplayTests
+```
 
 The hardware input format is compared with its own prepared format. A mono hardware
 input can feed a stereo graph output, so comparing those two sides would rebuild a
@@ -145,15 +162,15 @@ healthy engine on every shortcut press.
    channel 0 into a preallocated buffer, lock-free. Measured on real USB microphones, the
    first audio arrived 23 to 36 ms after the key press on the system default input and 60
    to 69 ms on a specifically chosen one.
-3. **Pill.** 160 ms after the press, if the key is still down, the pill appears. A pump
+3. **Pill.** After 40 ms, the pill shows amber until the first buffer arrives, then red. A pump
    on the audio queue reads new audio every 10 ms, measures loudness in 10 ms frames,
    and feeds the waveform. From 600 ms in, the live preview starts putting words in the
    pill.
-4. **Key up.** The recorder keeps going. Every 10 ms the tail rule checks whether the
+4. **Key up.** The timer stops and the dots appear immediately. The recorder keeps going. Every 10 ms the tail rule checks whether the
    speaker has finished (next section). Typing or clicking also ends it at once.
 5. **Transcribe.** The recording is resampled to 16 kHz mono and transcribed.
    With AI cleanup on, Apple's on-device model then tidies the text (see
-   [AI cleanup](#ai-cleanup)); it was warmed up at key down.
+   [AI cleanup](#ai-cleanup)); it warms once a press becomes a hold. Simple hesitations and doubled articles use a checked local edit.
 6. **Deliver.** Accessibility says whether a text field has focus. If it does, the text
    is pasted with Command-V through the clipboard, and the clipboard is restored half a
    second later. If not, the Copy card appears. Either way the dictation is added to
@@ -172,7 +189,7 @@ Dictation tools drop the last word for two reasons, and Keet handles both.
 **Audio stuck in flight.** An `AVAudioEngine` input tap delivers audio in blocks of at
 least 100 ms (the documented range is 100 to 400 ms). Stop the engine and whatever sits
 in the half-filled block is gone, and the end of the recording is exactly where the last
-word lives. Keet records through `AVAudioSinkNode` instead, which is called for every
+word lives. Keet uses a direct device callback or an `AVAudioSinkNode`, which is called for every
 hardware cycle.
 
 **Letting go too early.** People release the key while still finishing a word. Keet
@@ -186,12 +203,18 @@ transcribing them (`keet-bench lastword`):
 | 40 ms before the last word ends | none | 10 |
 | 40 ms before the last word ends | 300 ms | 10 |
 
-Cutting 40 ms early turned "the spacing feels off" into "the spacing feels", which is
-the failure people notice. Adding silence to the end made no difference, so Keet
-doesn't pad. The fix has to be capturing until the word actually ends.
+The table above records an earlier model run. On December 16, 2026, the current
+build kept 11 of 12 final words with no pad both at the cut and 40 ms early.
+For short English clips ending in activity, adding 300 ms of synthetic quiet
+recovered the missing word in both tests. This costs no extra microphone time.
+The decoder skips padding when the final 80 ms are already quiet or padding
+would require another encoder window. Noise can still obscure a last consonant.
 
-So after the key comes up, Keet keeps recording and stops at the first of these:
+After the key comes up, Keet keeps recording and stops at the first of these:
 
+- the last 100 ms have stayed within 4 dB of the room floor, at least 80 ms have
+  passed since release, the room is quieter than −50 dBFS, and the recording
+  peaked at least 18 dB above the room
 - 150 ms of continuous quiet has been heard (never sooner than 40 ms after release, so
   audio already in flight lands)
 - 600 ms has passed since release
@@ -200,10 +223,10 @@ So after the key comes up, Keet keeps recording and stops at the first of these:
 "Quiet" means below a speech threshold computed per dictation from 10 ms loudness frames:
 
 - **Room noise** is the lower of two estimates: the 15th percentile of every frame so far,
-  and the median of the first 80 ms after the key went down, which is nearly always
+  and the median of the first 80 ms of measurable input, ignoring digital silence, which is nearly always
   before you start talking.
 - **The threshold** is room noise plus 9 dB, pulled down toward 18 dB below the loudest
-  speech so soft endings still count, but never closer than 4 dB to the room noise.
+  speech so soft endings still count, but never closer than 6 dB to the room noise.
 
 - **Speech** means two or more loud frames in a row. A lone 10 ms spike is room noise
   and doesn't restart the quiet count.
@@ -214,9 +237,11 @@ read as quiet and the tail ran to its cap (700 ms tails). A quiet USB microphone
 speech peaking around −36 dB over a −54 dB room, still hit the cap on some dictations
 with the threshold only 4 dB above the noise, because noise spikes kept crossing it.
 
-`keet-bench tail` checks the rule end to end: each clip gets room noise mixed in, the
+`KEET_NOISE_SEED` selects a repeatable room noise sample (default 42). `keet-bench tail` checks the rule end to end: each clip gets room noise mixed in, the
 key is released 40 ms before the last word ends, the tail rule decides where capture
 stops, and the result is transcribed.
+
+The following measurements used the original fixed quiet margin.
 
 | Room | Last word kept | Tail after release |
 |---|---|---|
@@ -304,7 +329,7 @@ the speakers. Keet's own pipeline was ruled out: 210 saved test clips transcribe
 for word as before.
 
 So Keet mutes the default output while you dictate (`SpeakerMute`), the way Wispr Flow's
-"mute audio while dictating" does. It mutes 0.2 s after the pill appears, so the 105 ms
+"mute audio while dictating" does. It mutes 160 ms after playback starts, so the 105 ms
 start chime is still heard, and unmutes the moment capture stops (release, Escape, or a
 failed start), on the same queue as the recording so a short dictation can't leave the
 speakers muted. It leaves Bluetooth output and headphones alone, since they can't leak
@@ -365,8 +390,14 @@ instead ("ZipLyne", heard as "zip line"). Words need at least 3 letters. They're
 `~/Library/Application Support/Keet/dictionary.json`. The word-spotting model is
 downloaded the first time you add a word (`scripts/fetch-model.sh --dictionary` fetches
 it ahead of time) into `~/Library/Application Support/FluidAudio/Models/parakeet-ctc-110m-coreml`.
-FluidAudio has no call to switch word spotting off, so emptying the dictionary reloads
-the main model without it, which takes about a tenth of a second.
+Emptying the dictionary clears the extra pass without reloading the main model.
+
+`DictionaryScores` runs the same two Core ML models as the FluidAudio 0.17.4 scorer.
+It fills unused input with zeros, reads model output through its strides and computes
+probabilities only for frames that contain audio. Windows overlap by two seconds on
+long clips. Unknown tensor layouts fall back to FluidAudio. When updating FluidAudio,
+run `DictionaryScoresTests` with `KEET_REPLAY_DIR` set as above. It compares frame
+timing and every retained score against the reference with explicit zero padding.
 
 Measured on eight spoken sentences full of one person's product names, with a seven-word
 dictionary:
@@ -493,18 +524,25 @@ dictations and prints every change, every refusal, and the timings.
 
 ### Knowing it's listening
 
-When a hold becomes a dictation (160 ms in, the same moment the pill appears), Keet
-plays a soft two-note chime, D6 then G6, about 100 ms long, synthesized in code. Waiting
-160 ms keeps Option shortcuts silent. The chime reaches the microphone, so it was tested:
+Keet starts preparing the speaker on a separate queue after the first microphone
+buffer. Display audio can take more than 300 ms to wake up. The indicator and the
+keyboard remain responsive during that wait. Once the key has been down for 160 ms
+and the output is ready, Keet plays a soft two-note chime, D6 then G6, about 100 ms
+long. A release or shortcut cancels a pending cue. The chime reaches the microphone, so it was tested:
 mixed into spoken clips at −30 dB, louder than the speech it preceded, it added no words
 to any transcript. It can be turned off in Settings.
 
 ### Starting fast
 
-The engine is built and prepared at launch and prepared again after every stop, so a
-key press only has to call `start()`. The model is loaded and warmed at launch. The pill
-waits 160 ms before appearing, the same threshold below which a press counts as a stray
-tap, so Option shortcuts never flash it.
+Keet prepares the microphone and warms the model at launch. A short Option press can
+briefly show the indicator, but a press under 160 ms never pastes or chimes. To measure
+responsiveness, compare the session's key down, indicator presentation, first audio,
+chime start and release to text logs. Presentation records a request to the window
+server. It does not measure display scanout or sound reaching the listener.
+
+Run `KEET_SILENT_CUE_TEST=1 swift test --filter ReplayTests` to exercise the current
+output device at zero player volume, including cancellation while the device wakes up.
+Set `KEET_REPLAY_DIR` as above to measure both languages without ordering any windows.
 
 ### Knowing it's a dictation and not a shortcut
 
@@ -534,7 +572,7 @@ Keet asks Accessibility for the frontmost app's focused element and decides:
   or it advertises a caret (`AXSelectedTextRange`). Native terminals (Terminal, iTerm2,
   Ghostty and others) always get it; their text views use unusual roles.
 - **Everything else** (the desktop, lists, buttons, a web page with nothing selected)
-  gets the Copy card.
+  gets a persistent clipboard copy and a card in the bottom left.
 - **If Accessibility doesn't answer**, Keet pastes and shows the card too, so the text is
   never only in a paste that went nowhere.
 
@@ -561,7 +599,12 @@ When the caret sits right after a word, Keet adds a leading space.
 
 ### Pasting without losing your clipboard
 
-Keet saves every item on the clipboard, puts the text on it (marked with the
+When a transcript card appears, Keet leaves the text on the clipboard. If the app
+doesn’t answer Accessibility, Keet also posts Command-V using the same copy.
+Cancellation and error messages never copy automatically. The card sits inside
+the lower left of each display’s usable area. The recording pill stays centered.
+
+For ordinary pastes, Keet saves every item on the clipboard, puts the text on it (marked with the
 `org.nspasteboard.TransientType` and `AutoGeneratedType` markers so clipboard managers
 skip it), posts Command-V, and restores the original clipboard half a second later
 unless something else was copied in between. The synthetic keystrokes carry a tag so
@@ -731,7 +774,9 @@ Per-dictation timings are in the system log:
 
 Each dictation logs when the first audio arrived, the tail length, room noise,
 threshold and peak levels, transcription time, cleanup time and outcome, and key release
-to text. Transcripts are never logged.
+to text. The separate release-to-paste measurement includes saving and writing the
+clipboard and posting Command-V. History uses that measurement for pasted entries.
+The receiving app decides when to display the result. Transcripts are never logged.
 
 ```bash
 swift test                                   # tail rule and cleanup rule tests
@@ -768,6 +813,7 @@ typing: the pasted text lands in whatever app has focus.
 | `Sources/KeetCore/HebrewTranscriber.swift` | Downloading, loading and running the Hebrew model through whisper.cpp |
 | `Sources/KeetCore/AudioRecorder.swift` | Sink-node capture, device selection, test injection |
 | `Sources/KeetCore/AudioDevices.swift` | Listing input devices and watching for changes |
+| `Sources/KeetCore/DictionaryScores.swift` | Core ML word-spotting scores and overlapping audio windows |
 | `Sources/KeetCore/SpeechTail.swift` | Loudness tracking, noise floor, threshold, the tail rule |
 | `Sources/KeetCore/Cleanup.swift` | AI cleanup and the rules that decide which edits are kept |
 | `Sources/KeetCore/VocabularyGuard.swift` | Which of the Dictionary's word swaps are applied |

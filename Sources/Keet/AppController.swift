@@ -50,6 +50,8 @@ final class AppController: ObservableObject {
     let functionHotkey = FunctionKeyHotkey()
     private let hebrew = HebrewTranscriber()
     private var hebrewTask: Task<Void, Never>?
+    private var englishTask: Task<Void, Never>?
+    private var hebrewVerified = false
     /// Bumped whenever Hebrew is switched, so a stale download or load can't report in.
     private var hebrewGeneration = 0
     /// The key being held right now. While one dictation key is down the other is ignored.
@@ -104,9 +106,15 @@ final class AppController: ObservableObject {
     let history: HistoryStore
     let dictionary: DictionaryStore
     let overlay = OverlayController()
-    private let startSound = StartSound()
     let hotkey: HotkeyMonitor
-    private let inserter = TextInserter()
+    private let inserter: TextInserter
+    /// Headless, file-backed replay through the real session and delivery queues.
+    struct Replay {
+        let audio: URL
+        let language: DictationLanguage
+        let inserter: TextInserter
+    }
+    private let replay: Replay?
     private let transcriber = Transcriber()
     private let cleanup = Cleanup()
     private let speakerMute = SpeakerMute()
@@ -126,8 +134,8 @@ final class AppController: ObservableObject {
 
     /// Holds shorter than this are treated as a stray tap of the key.
     private let minimumHold: TimeInterval = 0.16
-    /// Show the pill only once the hold counts, so shortcuts and stray taps never flash it.
-    private let pillDelay: TimeInterval = 0.16
+    /// Acknowledge the press independently of the longer acceptance threshold.
+    private let pillDelay: TimeInterval = 0.04
 
     private var session: Session?
     private let dictationWork = DictationWorkQueue()
@@ -137,10 +145,15 @@ final class AppController: ObservableObject {
         let id: Int
         let language: DictationLanguage
         let pressed: CFAbsoluteTime
+        let cue = StartSound()
+        @MainActor var hasAudio = false
+        @MainActor var pillPresented = false
         var released: CFAbsoluteTime?
         var tracker: EnergyTracker
         var readIndex = 0
         var firstAudio: CFAbsoluteTime?
+        var lastAudio: CFAbsoluteTime?
+        @MainActor var destination: pid_t?
         /// When the microphone started, for the no-audio watchdog.
         var captureStarted: CFAbsoluteTime?
         var captureRebuilt = false
@@ -148,7 +161,7 @@ final class AppController: ObservableObject {
         var finished = false
         var lastMeterPush: CFAbsoluteTime = 0
         /// Escape on a long dictation: transcribe and keep it, but don't paste.
-        var keepOnly = false
+        @MainActor var keepOnly = false
 
         init(id: Int, language: DictationLanguage, sampleRate: Double, pressed: CFAbsoluteTime) {
             self.id = id
@@ -160,15 +173,18 @@ final class AppController: ObservableObject {
 
     private static var testing: Bool { ProcessInfo.processInfo.environment["KEET_TEST_AUDIO"] != nil }
 
-    init(history: HistoryStore? = nil, dictionary: DictionaryStore? = nil) {
+    init(history: HistoryStore? = nil, dictionary: DictionaryStore? = nil, replay: Replay? = nil) {
+        self.replay = replay
+        self.inserter = replay?.inserter ?? TextInserter()
         self.history = history ?? HistoryStore()
         self.dictionary = dictionary ?? DictionaryStore()
         let testFile = ProcessInfo.processInfo.environment["KEET_TEST_AUDIO"].map { URL(fileURLWithPath: $0) }
-        recorder = AudioRecorder(testAudioFile: testFile)
+        recorder = AudioRecorder(testAudioFile: replay?.audio ?? testFile)
         let saved = HotkeyChoice(rawValue: UserDefaults.standard.integer(forKey: "hotkey")) ?? .leftOption
         hotkeyChoice = saved
         hotkey = HotkeyMonitor(choice: saved)
         hebrewKey = FunctionKey(rawValue: UserDefaults.standard.integer(forKey: "hebrewKey"))
+        if let replay { hebrewKey = replay.language == .hebrew ? .f12 : nil }
         hotkey.functionKeyCode = hebrewKey?.rawValue
         selectedMicUID = UserDefaults.standard.string(forKey: "micUID")
         recorder.preferredDeviceUID = selectedMicUID
@@ -186,12 +202,10 @@ final class AppController: ObservableObject {
             self.overlay.hide()
         }
         hotkey.onActivity = { [weak self] in self?.userMovedOn() }
-        overlay.onCopy = { TextInserter.copyToClipboard($0) }
-        recorder.onInterruption = { [weak self] in
-            DispatchQueue.main.async { self?.keyReleased() }
-        }
+        overlay.onCopy = { [inserter] in inserter.copyTranscript($0) }
 
         self.dictionary.onChange = { [weak self] in self?.applyDictionary() }
+        guard replay == nil else { return }
         refreshDevices()
         deviceWatcher = AudioDeviceWatcher { [weak self] in
             MainActor.assumeIsolated { self?.devicesChanged() }
@@ -223,11 +237,22 @@ final class AppController: ObservableObject {
         if let key = hebrewKey { hebrewKeyTaken = !functionHotkey.register(key) }
         // UI tests can run without touching the model.
         guard ProcessInfo.processInfo.environment["KEET_SKIP_MODEL"] == nil else { return }
-        Task { await loadModel() }
+        // Hebrew can verify and warm its own model while English loads.
+        prepareHebrew()
+        loadModel()
     }
 
-    func loadModel() async {
+    func loadModel() {
+        guard englishTask == nil else { return }
         modelState = .loading
+        englishTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.englishTask = nil }
+            await self.loadEnglish()
+        }
+    }
+
+    private func loadEnglish() async {
         do {
             let t0 = CFAbsoluteTimeGetCurrent()
             try await transcriber.load()
@@ -240,9 +265,6 @@ final class AppController: ObservableObject {
             log.error("model load failed: \(error.localizedDescription, privacy: .public)")
             modelState = .failed(error.localizedDescription)
         }
-        // After English, which is the main key and the smaller model; Hebrew doesn't
-        // depend on it loading.
-        prepareHebrew()
     }
 
     // MARK: - Dictionary
@@ -264,10 +286,12 @@ final class AppController: ObservableObject {
                 let t0 = CFAbsoluteTimeGetCurrent()
                 try await self.transcriber.setVocabulary(words)
                 guard !Task.isCancelled else { return }
-                if !words.isEmpty { try await self.transcriber.warmUp() }
+                if !words.isEmpty { try await self.transcriber.warmDictionary() }
+                try Task.checkCancellation()
                 log.notice("dictionary of \(words.count) words ready in \(Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)) ms")
                 self.dictionaryState = words.isEmpty ? .empty : .active(words: words.count)
             } catch {
+                guard !Task.isCancelled else { return }
                 log.error("dictionary failed: \(error.localizedDescription, privacy: .public)")
                 self.dictionaryState = .failed(error.localizedDescription)
             }
@@ -287,6 +311,7 @@ final class AppController: ObservableObject {
             guard let self else { return }
             defer { if self.hebrewGeneration == generation { self.hebrewTask = nil } }
             do {
+                self.hebrewVerified = false
                 self.hebrewState = .loading
                 let checked = CFAbsoluteTimeGetCurrent()
                 let verified = await Task.detached(priority: .utility) { HebrewTranscriber.verifyModel() }.value
@@ -303,6 +328,7 @@ final class AppController: ObservableObject {
                     }
                 }
                 guard self.hebrewGeneration == generation else { return }
+                self.hebrewVerified = true
                 self.hebrewState = .loading
                 let t0 = CFAbsoluteTimeGetCurrent()
                 try await self.hebrew.load()
@@ -332,7 +358,7 @@ final class AppController: ObservableObject {
             hebrewTask = nil
             hebrew.unload()
             hebrewState = .off
-        } else if modelState != .loading {
+        } else {
             prepareHebrew()
         }
     }
@@ -494,7 +520,18 @@ final class AppController: ObservableObject {
             return
         }
         app.activate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [inserter] in inserter.paste(text) }
+        Task { [weak self] in
+            for _ in 0..<20 where !app.isActive {
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            guard let self else { return }
+            let target = await self.inserter.targetForDelivery(expectedPID: app.processIdentifier)
+            if target == .notEditable {
+                if self.session == nil { self.overlay.showTranscript(text) }
+            } else {
+                self.inserter.paste(text)
+            }
+        }
     }
 
     // MARK: - Dictation lifecycle
@@ -522,12 +559,29 @@ final class AppController: ObservableObject {
         // One dictation key at a time: the other is ignored until this one is let go.
         if let held = heldLanguage, held != language { return }
         let modelReady = language == .hebrew ? hebrewState.isReady : modelState.isReady
-        guard Self.testing || (modelReady && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized)
+        // A cached model may still be warming. Capture now and wait only
+        // at decode time. Never start a recording that depends on a download.
+        let warming = language == .hebrew
+            ? hebrewTask != nil && hebrewVerified && hebrewState == .loading
+            : englishTask != nil && modelState == .loading && Transcriber.modelIsPresent
+        guard Self.testing || ((modelReady || warming) &&
+            (replay != nil || AVCaptureDevice.authorizationStatus(for: .audio) == .authorized))
         else {
             let state = language == .hebrew ? String(describing: hebrewState) : String(describing: modelState)
             log.notice("key down ignored: \(language.rawValue, privacy: .public) model \(state, privacy: .public)")
             NSSound.beep()
-            if language == .hebrew, !modelReady { explainHebrewNotReady() }
+            if !modelReady, language == .hebrew {
+                explainHebrewNotReady()
+            } else if !modelReady {
+                if case .failed = modelState {
+                    loadModel()
+                    overlay.showResult("Retrying the English model.", note: "English unavailable")
+                } else {
+                    overlay.showResult("The English model is loading.", note: "English unavailable")
+                }
+            } else {
+                overlay.showResult("Allow microphone access in System Settings.", note: "Microphone unavailable")
+            }
             return
         }
         heldLanguage = language
@@ -548,6 +602,8 @@ final class AppController: ObservableObject {
             do {
                 try recorder.start()
             } catch {
+                current.finished = true
+                recorder.invalidate()
                 log.error("microphone start failed: \(error.localizedDescription, privacy: .public)")
                 DispatchQueue.main.async {
                     guard self.session === current else { return }
@@ -568,29 +624,54 @@ final class AppController: ObservableObject {
         }
 
         phase = .listening
-        inserter.prime()
-        if cleanupWanted, language == .english {
-            Task.detached(priority: .userInitiated) { [cleanup] in cleanup.prepare() }
-        }
-
+        if replay == nil { inserter.prime() }
         DispatchQueue.main.asyncAfter(deadline: .now() + pillDelay) { [weak self] in
-            guard let self, self.session === current else { return }
-            if self.startSoundOn { self.startSound.play() }
-            self.overlay.showListening(
-                since: Date(timeIntervalSinceReferenceDate: current.pressed), tag: language == .hebrew ? "HE" : nil)
-            // After the chime (105 ms plus output latency) so you still hear it. On the
-            // audio queue, so it can't land after this recording already finished.
-            if self.muteSpeakers {
-                self.audioQueue.asyncAfter(deadline: .now() + (self.startSoundOn ? 0.2 : 0)) { [weak self] in
-                    guard let self, !current.finished else { return }
-                    let result = self.speakerMute.mute()
-                    log.notice("session \(current.id): speakers: \(result, privacy: .public)")
-                }
+            guard let self, self.session === current, self.heldLanguage == language else { return }
+            self.overlay.showListening(since: Date(timeIntervalSinceReferenceDate: current.pressed),
+                                       tag: language == .hebrew ? "HE" : nil, ready: current.hasAudio,
+                                       headless: self.replay != nil)
+            current.pillPresented = true
+            let elapsed = Int((CFAbsoluteTimeGetCurrent() - current.pressed) * 1000)
+            log.notice("session \(current.id): indicator presented after \(elapsed) ms")
+        }
+        if cleanupWanted, language == .english {
+            DispatchQueue.main.asyncAfter(deadline: .now() + minimumHold) { [weak self] in
+                guard let self, self.session === current, self.heldLanguage == language else { return }
+                Task.detached(priority: .utility) { [cleanup = self.cleanup] in cleanup.prepare() }
             }
         }
         // Live words re-run the model several times a second: cheap for Parakeet, but
         // Whisper would compete with the final pass on the GPU.
-        if livePreview, language == .english { startLivePreview(current) }
+        if livePreview, modelReady, language == .english { startLivePreview(current) }
+    }
+
+    /// The chime means the device has actually supplied audio. Some headsets
+    /// take longer than the minimum hold to switch to microphone mode.
+    private func captureReady(_ current: Session) {
+        guard session === current, heldLanguage == current.language else { return }
+        current.hasAudio = true
+        if current.pillPresented { overlay.markListening() }
+        guard replay == nil else { return }
+        let sound = startSoundOn
+        if sound { current.cue.prepare() }
+        let delay = max(0, minimumHold - (CFAbsoluteTimeGetCurrent() - current.pressed))
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.session === current, self.heldLanguage == current.language else { return }
+            let mute = self.muteSpeakers
+            let afterCue: @Sendable (Bool) -> Void = { [queue = self.audioQueue, speakers = self.speakerMute] played in
+                if played {
+                    let elapsed = Int((CFAbsoluteTimeGetCurrent() - current.pressed) * 1000)
+                    log.notice("session \(current.id): chime started after \(elapsed) ms")
+                }
+                guard mute else { return }
+                queue.asyncAfter(deadline: .now() + (played ? 0.16 : 0)) {
+                    guard !current.finished, current.released == nil else { return }
+                    let result = speakers.mute()
+                    log.notice("session \(current.id): speakers: \(result, privacy: .public)")
+                }
+            }
+            if sound { current.cue.play(then: afterCue) } else { afterCue(false) }
+        }
     }
 
     /// While the key is held, re-transcribes the last 14 seconds a few times a second
@@ -611,11 +692,11 @@ final class AppController: ObservableObject {
                         continuation.resume(returning: (recorder.samples(from: start, to: count), rate))
                     }
                 }
-                if samples.count > Int(rate * 0.4),
+                if !Task.isCancelled, samples.count > Int(rate * 0.4),
                    let pcm = try? await Task.detached(priority: .userInitiated, operation: { [transcriber = self.transcriber] in
                        try transcriber.resample(samples, from: rate)
                    }).value,
-                   let text = try? await self.transcriber.transcribe(pcm),
+                   let text = try? await self.transcriber.preview(pcm),
                    !Task.isCancelled, self.session === current, self.phase == .listening, !text.isEmpty {
                     self.overlay.setLiveText(text)
                 }
@@ -632,15 +713,19 @@ final class AppController: ObservableObject {
         heldLanguage = nil
         hotkey.functionKeyHeld = false
         guard let current = session else { return }
-        let held = CFAbsoluteTimeGetCurrent() - current.pressed
+        current.cue.cancel()
+        let released = CFAbsoluteTimeGetCurrent()
+        let held = released - current.pressed
         log.notice("session \(current.id): key up after \(Int(held * 1000)) ms")
         liveTask?.cancel()
         if held < minimumHold {
             cancel(.shortcut)
             return
         }
+        if current.pillPresented { overlay.showTranscribing() }
+        current.destination = NSWorkspace.shared.frontmostApplication?.processIdentifier
         audioQueue.async {
-            if current.released == nil { current.released = CFAbsoluteTimeGetCurrent() }
+            if current.released == nil { current.released = released }
         }
     }
 
@@ -660,12 +745,13 @@ final class AppController: ObservableObject {
         hotkey.functionKeyHeld = false
         guard let current = session else { return }
         liveTask?.cancel()
+        current.cue.cancel()
         if reason == .escape, CFAbsoluteTimeGetCurrent() - current.pressed >= 2 {
             // Never throw away real speech: transcribe it, keep it in History, show it
             // on the card, but don't paste.
             log.notice("session \(current.id): escape, keeping the speech")
+            current.keepOnly = true
             audioQueue.async { [weak self] in
-                current.keepOnly = true
                 self?.finish(current)
             }
             return
@@ -700,10 +786,22 @@ final class AppController: ObservableObject {
             let fresh = recorder.samples(from: current.readIndex, to: count)
             current.readIndex = count
             current.tracker.consume(fresh)
-            if current.firstAudio == nil { current.firstAudio = CFAbsoluteTimeGetCurrent() }
+            current.lastAudio = CFAbsoluteTimeGetCurrent()
+            if current.firstAudio == nil {
+                current.firstAudio = current.lastAudio
+                DispatchQueue.main.async { [weak self] in self?.captureReady(current) }
+            }
         }
 
         let now = CFAbsoluteTimeGetCurrent()
+        if let last = current.lastAudio, recorder.interrupted || now - last > timeout {
+            // Preserve samples already spoken on disconnect. The next press
+            // builds a new graph, even if the device list never changed.
+            log.error("session \(current.id): microphone interrupted, keeping captured audio")
+            recorder.invalidate()
+            finish(current)
+            return
+        }
         if now - current.lastMeterPush >= 1.0 / 40 {
             current.lastMeterPush = now
             let level = current.tracker.meterLevel
@@ -722,7 +820,7 @@ final class AppController: ObservableObject {
 
         guard let released = current.released else { return }
         let elapsedMs = Int((now - released) * 1000)
-        guard tail.shouldStop(elapsedMs: elapsedMs, trailingQuietMs: current.tracker.trailingQuietMs) else { return }
+        guard tail.shouldStop(elapsedMs: elapsedMs, tracker: current.tracker) else { return }
         finish(current)
     }
 
@@ -754,6 +852,9 @@ final class AppController: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.session === current else { return }
             self.session = nil
+            self.heldLanguage = nil
+            self.hotkey.functionKeyHeld = false
+            self.liveTask?.cancel()
             self.phase = .idle
             self.audioLevels.reset()
             NSSound.beep()
@@ -776,7 +877,10 @@ final class AppController: ObservableObject {
         guard !current.finished else { return }
         current.finished = true
         current.pump?.cancel()
-        if current.released == nil { current.released = CFAbsoluteTimeGetCurrent() }
+        if current.released == nil {
+            current.cue.cancel()
+            current.released = CFAbsoluteTimeGetCurrent()
+        }
         let released = current.released!
         let tailMs = Int((CFAbsoluteTimeGetCurrent() - released) * 1000)
         let rate = recorder.sampleRate
@@ -812,7 +916,12 @@ final class AppController: ObservableObject {
         session current: Session
     ) {
         let isLatest = dictationWork.isLatest(current.id)
-        if session === current { session = nil }
+        if session === current {
+            session = nil
+            heldLanguage = nil
+            hotkey.functionKeyHeld = false
+            liveTask?.cancel()
+        }
         if isLatest {
             audioLevels.reset()
             phase = .transcribing
@@ -820,6 +929,11 @@ final class AppController: ObservableObject {
         }
         dictationWork.enqueue { [weak self] in
             guard let self else { return }
+            if current.language == .english {
+                await self.englishTask?.value
+            } else if self.hebrewState == .loading, self.hebrewVerified {
+                await self.hebrewTask?.value
+            }
             let t0 = CFAbsoluteTimeGetCurrent()
             var text = ""
             do {
@@ -837,6 +951,7 @@ final class AppController: ObservableObject {
                 log.error("transcription failed: \(error.localizedDescription, privacy: .public)")
                 if self.dictationWork.isLatest(current.id), self.session == nil {
                     self.phase = .idle
+                    guard self.replay == nil else { return }
                     self.overlay.showResult("Try again. If this keeps happening, reopen Keet.",
                                             note: "The speech couldn't be transcribed")
                 }
@@ -850,19 +965,26 @@ final class AppController: ObservableObject {
                 log.notice("session \(current.id): cleanup \(result.ms) ms, \(result.note, privacy: .public)")
                 cleaned = result
             }
+            let keepOnly = current.keepOnly
+            let target: TextInserter.Target
+            if keepOnly || text.isEmpty { target = .notEditable }
+            else if self.replay != nil { target = .editable(needsLeadingSpace: false) }
+            else { target = await self.inserter.targetForDelivery(expectedPID: current.destination) }
             let latencyMs = Int((CFAbsoluteTimeGetCurrent() - released) * 1000)
-            let keepOnly = await self.keepOnly(current)
             self.deliver(cleaned?.text ?? text, raw: cleaned?.changed == true ? text : nil, language: current.language,
                          ownsOverlay: self.dictationWork.isLatest(current.id),
                          audioSeconds: Double(samples.count) / max(rate, 1),
-                         latencyMs: latencyMs, peakDb: peakDb, noiseDb: noiseDb,
-                         timing: (tailMs, transcribeMs, cleaned?.ms), keepOnly: keepOnly)
+                         released: released, sessionID: current.id, peakDb: peakDb, noiseDb: noiseDb,
+                         timing: (tailMs, transcribeMs, cleaned?.ms), keepOnly: keepOnly, target: target)
             log.notice("session \(current.id): transcribe \(transcribeMs) ms, release to text \(latencyMs) ms")
         }
     }
 
     /// Unmutes the speakers if a dictation had them muted. Called when Keet quits.
-    func restoreSpeakers() { speakerMute.restore() }
+    func restoreAfterQuit() {
+        speakerMute.restore()
+        inserter.restoreClipboard()
+    }
 
     /// Cleanup is on and this isn't an insertion test. Whether Apple Intelligence can
     /// run it is checked off the main thread, so key down stays fast.
@@ -870,48 +992,62 @@ final class AppController: ObservableObject {
         aiCleanup && !Self.testing && ProcessInfo.processInfo.environment["KEET_FAKE_TEXT"] == nil
     }
 
-    private nonisolated func keepOnly(_ current: Session) async -> Bool {
-        await withCheckedContinuation { continuation in
-            audioQueue.async { continuation.resume(returning: current.keepOnly) }
-        }
-    }
-
     private func deliver(
         _ text: String, raw: String?, language: DictationLanguage, ownsOverlay: Bool, audioSeconds: Double,
-        latencyMs: Int, peakDb: Float, noiseDb: Float, timing: (tail: Int, model: Int, cleanup: Int?), keepOnly: Bool
+        released: CFAbsoluteTime, sessionID: Int, peakDb: Float, noiseDb: Float, timing: (tail: Int, model: Int, cleanup: Int?), keepOnly: Bool,
+        target: TextInserter.Target
     ) {
         // A newer dictation may already be showing its pill; leave that alone.
-        let ownsOverlay = ownsOverlay && session == nil
-        if ownsOverlay { phase = .idle }
+        if ownsOverlay && session == nil { phase = .idle }
+        let ownsOverlay = ownsOverlay && session == nil && replay == nil
         guard !text.isEmpty else {
-            if ownsOverlay { overlay.hide() }
+            if ownsOverlay {
+                if audioSeconds < 0.1 {
+                    overlay.showResult("Wait for the start sound before speaking.", note: "No audio captured")
+                } else {
+                    overlay.hide()
+                }
+            }
             return
         }
+        func elapsedMs() -> Int { Int((CFAbsoluteTimeGetCurrent() - released) * 1000) }
         if keepOnly {
             if ownsOverlay { overlay.showResult(text, note: "Cancelled, not pasted. Saved in History.") }
             let app = NSWorkspace.shared.frontmostApplication
             history.add(Dictation(
                 date: Date(), text: text, appName: app?.localizedName, bundleID: app?.bundleIdentifier,
-                audioSeconds: audioSeconds, latencyMs: latencyMs, delivery: .cancelled, peakDb: peakDb, noiseDb: noiseDb,
+                audioSeconds: audioSeconds, latencyMs: elapsedMs(), delivery: .cancelled, peakDb: peakDb, noiseDb: noiseDb,
                 tailMs: timing.tail, transcribeMs: timing.model, rawText: raw, cleanupMs: timing.cleanup,
                 language: language))
             return
         }
-        let target = inserter.currentTarget()
-        log.notice("insert target: \(String(describing: target), privacy: .public), focus: \(self.inserter.lastFocus, privacy: .public)")
         let app = NSWorkspace.shared.frontmostApplication
-        var delivery = Dictation.Delivery.pasted
+        // Include the clipboard snapshot, write and actual paste event in
+        // History. The receiving app may render the text on a later frame.
+        let delivery: Dictation.Delivery
+        let latencyMs: Int
         switch target {
-        case .editable(let needsLeadingSpace):
-            if ownsOverlay { overlay.hide() }
-            inserter.paste(needsLeadingSpace ? " " + text : text)
-        case .unknown:
-            // Paste in case it lands, and show the card in case it doesn't.
-            inserter.paste(text)
-            if ownsOverlay { overlay.showResult(text, note: "Pasted. Copy it here if it didn't land.") }
+        case .editable, .unknown:
+            let prefix: String
+            if case .editable(true) = target { prefix = " " } else { prefix = "" }
+            if ownsOverlay, target == .unknown {
+                let posted = inserter.copyTranscript(text, alsoPaste: true)
+                latencyMs = elapsedMs()
+                delivery = posted ? .pasted : .card
+                overlay.showTranscript(text, pasteAttempt: posted)
+            } else {
+                inserter.paste(prefix + text)
+                latencyMs = elapsedMs()
+                delivery = .pasted
+                if ownsOverlay { overlay.hide() }
+            }
+            if delivery == .pasted {
+                log.notice("session \(sessionID): release to paste event \(latencyMs) ms")
+            }
         case .notEditable:
             delivery = .card
-            if ownsOverlay { overlay.showResult(text) }
+            if ownsOverlay { overlay.showTranscript(text) }
+            latencyMs = elapsedMs()
         }
         history.add(Dictation(
             date: Date(), text: text, appName: app?.localizedName, bundleID: app?.bundleIdentifier,

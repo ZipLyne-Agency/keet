@@ -4,6 +4,18 @@ import Testing
 /// The rules that decide which of the language model's edits reach the text. Each
 /// case follows an edit the on-device model proposed for a real dictation.
 struct CleanupRuleTests {
+    @Test func quickEditsPreserveProtectedWordsPunctuationAndMeaning() {
+        #expect(Cleanup.simpleCleanup("Can you uh check the file?", terms: []) == "Can you check the file?")
+        #expect(Cleanup.simpleCleanup("The the meeting starts now.", terms: []) == "The meeting starts now.")
+        #expect(Cleanup.simpleCleanup("I um don't want that.", terms: []) == "I don't want that.")
+        #expect(Cleanup.simpleCleanup("Use the um field now.", terms: ["um"]) == nil)
+        #expect(Cleanup.simpleCleanup("Please delete uh, only that.", terms: []) == nil)
+        #expect(Cleanup.simpleCleanup("I um really like uh, that.", terms: []) == nil)
+        #expect(!Cleanup.hasSomethingToRemove("I had had enough."))
+        #expect(!Cleanup.hasSomethingToRemove("I know that that works."))
+        #expect(!Cleanup.hasSomethingToRemove("The code is 7 7 3."))
+    }
+
     private func cleaned(_ raw: String, _ proposed: String, terms: [String] = []) -> String? {
         let present = terms.filter { raw.contains($0) }
         if case .accept(let text) = Cleanup.check(proposed, against: raw, terms: present, protecting: terms) { return text }

@@ -58,6 +58,8 @@ final class HistoryStore: ObservableObject {
             if keepOnDisk {
                 save()
             } else {
+                pendingSave?.cancel()
+                pendingSave = nil
                 // Serialize deletion behind pending saves, so a queued snapshot
                 // cannot recreate private history after persistence was disabled.
                 let url = url
@@ -99,18 +101,112 @@ final class HistoryStore: ObservableObject {
         entries = sample
     }
 
+    struct Day {
+        let day: Date
+        var items: [Dictation] = []
+        var words = 0
+    }
+
+    // SwiftUI also asks for the feed during key-down and release. Keep the day
+    // buckets and word totals between those updates, including at the 10,000 cap.
+    private var calendar: Calendar?
+    private var days: [Day] = []
+    private var total = 0
+    private var search: (query: String, days: [Day])?
+    private var pendingSave: DispatchWorkItem?
+
+    private func ensureIndex() {
+        let current = Calendar.current
+        guard current != calendar else { return }
+        calendar = current
+        search = nil
+        days = []
+        total = 0
+        var positions: [Date: Int] = [:]
+        for entry in entries {
+            let day = current.startOfDay(for: entry.date)
+            if positions[day] == nil {
+                positions[day] = days.count
+                days.append(Day(day: day))
+            }
+            let index = positions[day]!
+            let count = entry.words
+            days[index].items.append(entry)
+            days[index].words += count
+            total += count
+        }
+    }
+
+    var totalWords: Int { ensureIndex(); return total }
+
+    func summary(on date: Date = Date()) -> (count: Int, words: Int) {
+        ensureIndex()
+        let day = Calendar.current.startOfDay(for: date)
+        guard let group = days.first(where: { $0.day == day }) else { return (0, 0) }
+        return (group.items.count, group.words)
+    }
+
+    func groups(matching query: String) -> [Day] {
+        ensureIndex()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { search = nil; return days }
+        if search?.query == q, let search { return search.days }
+        let result = days.compactMap { group -> Day? in
+            let matches = group.items.filter {
+                $0.text.localizedCaseInsensitiveContains(q) || ($0.appName ?? "").localizedCaseInsensitiveContains(q)
+            }
+            guard !matches.isEmpty else { return nil }
+            return Day(day: group.day, items: matches, words: matches.reduce(0) { $0 + $1.words })
+        }
+        search = (q, result)
+        return result
+    }
+
+    private func removeFromIndex(_ entry: Dictation) {
+        guard let calendar else { return }
+        let date = calendar.startOfDay(for: entry.date)
+        guard let index = days.firstIndex(where: { $0.day == date }) else { return }
+        let words = entry.words
+        days[index].items.removeAll { $0.id == entry.id }
+        days[index].words -= words
+        total -= words
+        if days[index].items.isEmpty { days.remove(at: index) }
+    }
+
     func add(_ dictation: Dictation) {
+        search = nil
+        if let calendar {
+            let day = calendar.startOfDay(for: dictation.date)
+            if days.first?.day != day {
+                let existing = days.firstIndex(where: { $0.day == day })
+                let group = existing.map { days.remove(at: $0) } ?? Day(day: day)
+                days.insert(group, at: 0)
+            }
+            let words = dictation.words
+            days[0].items.insert(dictation, at: 0)
+            days[0].words += words
+            total += words
+            if entries.count >= limit {
+                for dropped in entries.dropFirst(limit - 1) { removeFromIndex(dropped) }
+            }
+        }
         entries.insert(dictation, at: 0)
         if entries.count > limit { entries.removeLast(entries.count - limit) }
         save()
     }
 
     func delete(_ id: Dictation.ID) {
-        entries.removeAll { $0.id == id }
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        search = nil
+        removeFromIndex(entries[index])
+        entries.remove(at: index)
         save()
     }
 
     func clear() {
+        search = nil
+        days = []
+        total = 0
         entries.removeAll()
         save()
     }
@@ -128,14 +224,17 @@ final class HistoryStore: ObservableObject {
 
     private func save() {
         guard keepOnDisk else { return }
+        pendingSave?.cancel()
         let snapshot = entries
         let url = url
-        writer.async {
+        let work = DispatchWorkItem {
             let encoder = JSONEncoder()
             encoder.dateEncodingStrategy = .iso8601
             guard let data = try? encoder.encode(snapshot) else { return }
             try? data.write(to: url, options: [.atomic])
         }
+        pendingSave = work
+        writer.async(execute: work)
     }
 
     /// Early builds kept plain strings in UserDefaults; bring them over once.

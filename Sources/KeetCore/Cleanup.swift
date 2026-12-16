@@ -39,6 +39,7 @@ public final class Cleanup: @unchecked Sendable {
 
     private let lock = NSLock()
     private var prepared: AnyObject?
+    private var preparing = false
 
     public init() {}
 
@@ -62,9 +63,18 @@ public final class Cleanup: @unchecked Sendable {
     public func prepare() {
         #if canImport(FoundationModels)
         guard #available(macOS 26.0, *), availability == .ready else { return }
+        let shouldPrepare = lock.withLock {
+            guard prepared == nil, !preparing else { return false }
+            preparing = true
+            return true
+        }
+        guard shouldPrepare else { return }
         let session = Self.makeSession()
         session.prewarm()
-        lock.withLock { prepared = session }
+        lock.withLock {
+            prepared = session
+            preparing = false
+        }
         #endif
     }
 
@@ -82,6 +92,9 @@ public final class Cleanup: @unchecked Sendable {
 
         #if canImport(FoundationModels)
         guard #available(macOS 26.0, *), availability == .ready else { return finish(nil, "skipped: unavailable") }
+        if let cleaned = Self.simpleCleanup(raw, terms: terms) {
+            return finish(cleaned, "local cleanup")
+        }
         let session = lock.withLock { () -> AnyObject? in
             defer { prepared = nil }
             return prepared
@@ -123,6 +136,30 @@ public final class Cleanup: @unchecked Sendable {
         #else
         return finish(nil, "skipped: unavailable")
         #endif
+    }
+
+    /// Avoid generating the entire sentence just to remove an unambiguous
+    /// hesitation or doubled article. Leave contextual edits to the model.
+    static func simpleCleanup(_ raw: String, terms: [String]) -> String? {
+        let input = tokens(raw)
+        guard input.map(\.surface).joined(separator: " ") == raw else { return nil }
+        var kept: [String] = []
+        let protected = Set(terms.flatMap { words($0) })
+        for (index, token) in input.enumerated() {
+            if index > 0, index + 1 < input.count, !protected.contains(token.norm) {
+                if ["uh", "uhh", "um", "umm", "uhm"].contains(token.surface) { continue }
+                if ["the", "a", "an"].contains(token.surface),
+                   input[index - 1].surface.lowercased() == token.surface { continue }
+            }
+            kept.append(token.surface)
+        }
+        guard kept.count < input.count else { return nil }
+        let result = kept.joined(separator: " ")
+        guard !hasSomethingToRemove(result),
+              case .accept(let checked) = check(result, against: raw, terms: terms.filter { raw.contains($0) },
+                                                 protecting: terms),
+              checked == result else { return nil }
+        return result
     }
 
     // MARK: - Instructions
@@ -318,7 +355,8 @@ public final class Cleanup: @unchecked Sendable {
         "fifteen", "twenty", "thirty", "forty", "fifty", "hundred", "thousand", "half", "couple", "few",
     ]
     /// Said twice on purpose.
-    private static let emphasis: Set<String> = ["really", "very", "so", "no", "much", "super", "way", "too", "yes", "yeah", "bye", "ha"]
+    private static let emphasis: Set<String> = ["really", "very", "so", "no", "much", "super", "way", "too", "yes", "yeah", "bye", "ha",
+                                                 "had", "that", "is", "was", "can", "do", "will"]
 
     /// Whether the rules would let anything be removed from this transcript: a filler,
     /// a filler "like", "you know", "I mean," or a repeat. Most dictations have none of
@@ -344,7 +382,8 @@ public final class Cleanup: @unchecked Sendable {
             for length in stride(from: min(4, indices.count - k), through: 1, by: -1) {
                 let block = (0..<length).map { raw[at + $0].norm }
                 guard indices[k + length - 1] == at + length - 1 else { continue }
-                if length == 1, emphasis.contains(word) { continue }
+                if length == 1, emphasis.contains(word) || negations.contains(word)
+                    || word.contains(where: \.isNumber) || numberWords.contains(word) { continue }
                 let next = at + length + length <= raw.count ? (0..<length).map { raw[at + length + $0].norm } : nil
                 let previous = at - length >= 0 ? (0..<length).map { raw[at - length + $0].norm } : nil
                 if block == next || block == previous { stutter = length; break }

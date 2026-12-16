@@ -8,6 +8,7 @@ private let overlayLog = Logger(subsystem: "agency.ziplyne.keet", category: "ove
 final class OverlayModel: ObservableObject {
     enum Phase: Equatable {
         case hidden
+        case starting
         case listening
         case transcribing
         case result(String)
@@ -19,6 +20,7 @@ final class OverlayModel: ObservableObject {
     /// Per-bar variation so the wave looks like a voice rather than a level meter.
     @Published var jitter: [CGFloat] = Array(repeating: 1, count: 11)
     @Published var copied = false
+    @Published var copyFailed = false
     /// Words heard so far, shown in the pill while you talk.
     @Published var liveText = ""
     /// Heading on the Copy card.
@@ -200,7 +202,7 @@ private struct ResultCard: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Circle().fill(Term.amber).frame(width: 6, height: 6)
-                Text(model.cardNote.uppercased())
+                Text(model.copyFailed ? "COULDN’T COPY TEXT" : model.cardNote.uppercased())
                     .font(.mono(10, .bold))
                     .foregroundStyle(Term.amber)
                     .lineLimit(1)
@@ -225,10 +227,12 @@ private struct ResultCard: View {
             .onTapGesture(perform: onCopy)
 
             HStack {
-                Text("CLICK THE TEXT OR PRESS COPY").font(.mono(9)).foregroundStyle(Term.faint)
+                if model.copied {
+                    Text("COPIED TO CLIPBOARD").font(.mono(10, .bold)).foregroundStyle(Term.green)
+                }
                 Spacer()
                 Button(action: onCopy) {
-                    Text(model.copied ? "COPIED" : "COPY")
+                    Text(model.copied ? "COPY AGAIN" : "COPY")
                         .font(.mono(11, .bold))
                         .foregroundStyle(model.copied ? Term.black : Term.amber)
                         .padding(.horizontal, 14)
@@ -274,11 +278,11 @@ private struct OverlayRoot: View {
             switch model.phase {
             case .hidden:
                 Color.clear
-            case .listening, .transcribing:
+            case .starting, .listening, .transcribing:
                 Pill(model: model)
                     .transition(
                         .asymmetric(
-                            insertion: .scale(scale: 0.55, anchor: .bottom).combined(with: .opacity),
+                            insertion: .identity,
                             removal: .scale(scale: 0.85, anchor: .bottom).combined(with: .opacity)))
             case .result(let text):
                 ResultCard(text: text, model: model, onCopy: onCopy, onClose: onClose)
@@ -325,7 +329,7 @@ private final class FirstMouseHostingView<Content: View>: NSHostingView<Content>
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-/// The floating indicator at the bottom center of the screen you're working on.
+/// The recording indicator stays centered. Result cards sit at the lower left.
 @MainActor
 final class OverlayController {
     static let margin: CGFloat = 16
@@ -336,7 +340,7 @@ final class OverlayController {
     static let listeningSize = NSSize(width: captionTextWidth + 44 + 12 + 32 + 2 * margin + 40, height: 140)
 
     let model = OverlayModel()
-    var onCopy: (String) -> Void = { _ in }
+    var onCopy: (String) -> Bool = { _ in false }
 
     /// One panel per screen, all showing the same model, so the pill is visible on
     /// whichever display you're looking at. (Following only the focused window's
@@ -398,19 +402,23 @@ final class OverlayController {
         return false
     }
 
-    func showListening(since start: Date = Date(), tag: String? = nil) {
+    func showListening(since start: Date, tag: String?, ready: Bool, headless: Bool = false) {
         dismissTimer?.invalidate()
         model.resetLevels()
         model.liveText = ""
         model.tag = tag
         model.startedAt = start
         model.stoppedAt = nil
-        present(size: Self.listeningSize, interactive: false)
-        model.phase = .listening
+        model.phase = ready ? .listening : .starting
+        if !headless { present(size: Self.listeningSize, interactive: false) }
+    }
+
+    func markListening() {
+        if model.phase == .starting { model.phase = .listening }
     }
 
     func showTranscribing() {
-        guard model.phase == .listening else { return }
+        guard model.phase == .listening || model.phase == .starting else { return }
         model.stoppedAt = Date()
         model.phase = .transcribing
     }
@@ -420,8 +428,14 @@ final class OverlayController {
         model.liveText = text
     }
 
-    func showResult(_ text: String, note: String = "No text field selected") {
-        model.copied = false
+    func showTranscript(_ text: String, pasteAttempt: Bool? = nil) {
+        let copied = pasteAttempt ?? onCopy(text)
+        showResult(text, note: pasteAttempt == nil ? "No text field selected" : "Paste unconfirmed", copied: copied)
+    }
+
+    func showResult(_ text: String, note: String, copied: Bool? = nil) {
+        model.copied = copied == true
+        model.copyFailed = copied == false
         model.cardNote = note
         model.liveText = ""
         let measure = NSHostingView(
@@ -452,8 +466,9 @@ final class OverlayController {
 
     private func copyResult() {
         guard case .result(let text) = model.phase else { return }
-        onCopy(text)
-        model.copied = true
+        model.copied = onCopy(text)
+        model.copyFailed = !model.copied
+        guard model.copied else { return }
         scheduleDismiss(after: 1.1, force: true)
     }
 
@@ -472,13 +487,17 @@ final class OverlayController {
         }
     }
 
+    static func origin(in visible: NSRect, size: NSSize, interactive: Bool) -> NSPoint {
+        NSPoint(x: interactive ? visible.minX : visible.midX - size.width / 2, y: visible.minY + 6)
+    }
+
     private func present(size: NSSize, interactive: Bool) {
         orderOutWork?.cancel()
         let screens = targetScreens
         preparePanels(for: screens)
         for (panel, screen) in zip(panels, screens) {
             let visible = screen.visibleFrame
-            let origin = NSPoint(x: visible.midX - size.width / 2, y: visible.minY + 6)
+            let origin = Self.origin(in: visible, size: size, interactive: interactive)
             panel.setFrame(NSRect(origin: origin, size: size), display: false)
             panel.ignoresMouseEvents = !interactive
             panel.orderFrontRegardless()

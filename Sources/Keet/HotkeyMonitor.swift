@@ -130,6 +130,7 @@ final class FunctionKeyHotkey {
     private var registration: EventHotKeyRef?
     private var handler: EventHandlerRef?
     private var held = false
+    private var registrationID: UInt32 = 0
     private let releaseWatch = ReleaseWatch()
 
     init() {
@@ -146,7 +147,9 @@ final class FunctionKeyHotkey {
                                   nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
                 guard id.signature == FunctionKeyHotkey.signature else { return OSStatus(eventNotHandledErr) }
                 let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
-                Unmanaged<FunctionKeyHotkey>.fromOpaque(refcon).takeUnretainedValue().handle(pressed: pressed)
+                let owner = Unmanaged<FunctionKeyHotkey>.fromOpaque(refcon).takeUnretainedValue()
+                guard owner.key != nil, owner.registrationID == id.id else { return noErr }
+                owner.handle(pressed: pressed)
                 return noErr
             },
             types.count, &types, Unmanaged.passUnretained(self).toOpaque(), &handler)
@@ -164,12 +167,13 @@ final class FunctionKeyHotkey {
     func register(_ key: FunctionKey?) -> Bool {
         if let registration { UnregisterEventHotKey(registration) }
         registration = nil
+        registrationID &+= 1
         held = false
         releaseWatch.stop()
         self.key = key
         guard let key else { return true }
         let status = RegisterEventHotKey(
-            UInt32(key.rawValue), 0, EventHotKeyID(signature: Self.signature, id: 1), GetEventDispatcherTarget(), 0,
+            UInt32(key.rawValue), 0, EventHotKeyID(signature: Self.signature, id: registrationID), GetEventDispatcherTarget(), 0,
             &registration)
         if status != noErr { self.key = nil }
         return status == noErr
@@ -213,7 +217,14 @@ final class HotkeyMonitor {
         case escape
     }
 
-    var choice: HotkeyChoice
+    var choice: HotkeyChoice {
+        didSet {
+            guard choice != oldValue else { return }
+            releaseWatch.stop()
+            if held { cancel(.shortcut) }
+            held = false
+        }
+    }
     var onPress: () -> Void = {}
     var onRelease: () -> Void = {}
     var mayDictate: DictationGate = secureInputOff
@@ -236,10 +247,13 @@ final class HotkeyMonitor {
     private var listener: KeyboardEventTap?
     private var held = false
     private var cancelled = false
-    private var pressedAt: CFAbsoluteTime = 0
+    private var pressedAt: CGEventTimestamp = 0
     private let releaseWatch = ReleaseWatch()
 
-    private var inShortcutWindow: Bool { CFAbsoluteTimeGetCurrent() - pressedAt < shortcutWindow }
+    private func inShortcutWindow(_ event: KeyboardEventSnapshot) -> Bool {
+        let time = event.timestamp == 0 ? DispatchTime.now().uptimeNanoseconds : event.timestamp
+        return time >= pressedAt && Double(time - pressedAt) < shortcutWindow * 1e9
+    }
 
     private func cancel(_ reason: CancelReason) {
         guard !cancelled else { return }
@@ -314,7 +328,7 @@ final class HotkeyMonitor {
                     }
                     held = true
                     cancelled = false
-                    pressedAt = CFAbsoluteTimeGetCurrent()
+                    pressedAt = event.timestamp == 0 ? now : event.timestamp
                     onPress()
                     releaseWatch.start(
                         isDown: { [choice] in choice.isDown(CGEventSource.flagsState(.combinedSessionState)) },
@@ -322,13 +336,14 @@ final class HotkeyMonitor {
                 } else if !down, held {
                     released()
                 }
-            } else if held, choice.othersHeld(flags), inShortcutWindow {
+            } else if held, choice.othersHeld(flags), inShortcutWindow(event) {
                 cancel(.shortcut)
             }
 
         case .keyDown:
             let code = event.code
-            if code == functionKeyCode { return }
+            // The last result can arrive while the next key is already down.
+            if event.sourceTag == TextInserter.syntheticEventTag || code == functionKeyCode { return }
             // During a Hebrew dictation the main key's state doesn't matter: Escape
             // cancels it, and nothing else does.
             if functionKeyHeld {
@@ -338,23 +353,20 @@ final class HotkeyMonitor {
             if held {
                 if code == kVK_Escape {
                     cancel(.escape)
-                } else if inShortcutWindow {
+                } else if inShortcutWindow(event) {
                     // Option+arrow, Option+letter: a shortcut, not dictation.
                     cancel(.shortcut)
                 }
                 // Later keys are ignored: a bumped key must not throw away minutes of speech.
             } else {
-                // Our own Command-V paste arrives here too; it isn't the user.
-                if event.sourceTag != TextInserter.syntheticEventTag {
-                    onActivity()
-                }
+                onActivity()
                 if code == kVK_Escape { onEscape() }
             }
 
         case .leftMouseDown, .rightMouseDown, .otherMouseDown:
             if functionKeyHeld { return }
             if held {
-                if inShortcutWindow { cancel(.shortcut) }
+                if inShortcutWindow(event) { cancel(.shortcut) }
             } else {
                 onActivity()
             }

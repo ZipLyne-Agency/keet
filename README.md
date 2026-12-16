@@ -6,24 +6,22 @@ leaves the Mac.
 
 Keet transcribes with NVIDIA's **Parakeet Unified 0.6B** (English) on the Apple Neural
 Engine, through [FluidAudio](https://github.com/FluidInference/FluidAudio). Transcribing a
-few seconds of speech takes 30 to 70 ms on an M5 Max. The microphone graph is prepared
-before you press the key and reused while its hardware format stays the same.
+few seconds of speech takes 30 to 70 ms on an M5 Max. Keet prepares the microphone before you press the key. Compatible built-in and USB inputs use Core Audio directly. Other inputs use AVAudioEngine. Both stop capturing between holds.
 
 - **Hold to talk.** A pill at the bottom of the screen shows a live waveform (and,
   optionally, the words as you say them).
 - **Talk for as long as you like.** A bumped key or a click can't end a long dictation,
   and even Escape keeps what you said (in History, unpasted).
-- **The last word always makes it.** Keet keeps listening for a moment after you let go,
+- **Protection for the last word.** Keet keeps listening for a moment after you let go,
   but only while you're still finishing a word. See [how](docs/REMAKE.md#the-tail-why-the-last-word-never-gets-cut).
-- **No text field? No lost words.** If nothing can take text, a card shows what you said with a Copy button.
+- **No text field? No lost words.** If nothing can take text, Keet copies your dictation and shows it in the bottom left.
 - **Everything you've said, in one place.** The Keet window keeps your history with search,
   copy, paste-into-the-last-app, and export.
 - **A dictionary for your words.** Names, companies and jargon get spelled your way
   (ZipLyne, not "zip line").
 - **AI cleanup, on the Mac.** Apple's on-device model drops "um", filler "like" and
   repeated words. Strict rules keep only those edits, so it can't change what you meant.
-  Dictations with nothing to remove skip it and wait nothing extra; the rest wait about
-  half a second. It needs Apple Intelligence (macOS 26 or later).
+  Keet removes simple hesitations and doubled articles locally. Only edits that need context wait for the model. It needs Apple Intelligence (macOS 26 or later).
   See [how](docs/REMAKE.md#ai-cleanup).
 - **Your choice of microphone**, with an input volume slider and a live level test.
 - **Hebrew on its own key.** Pick a function key (F12, say) in Settings and hold it to
@@ -74,11 +72,12 @@ signs ad hoc, and macOS asks again after every rebuild.
 | Let go | The text is pasted where your cursor is |
 | Escape while holding | Cancels; after 2 seconds of talking, the text is kept in History instead of pasted |
 | Option + another key, or a click, in the first 0.6 s | Treated as a normal shortcut, never a dictation |
-| Let go with no text field focused | A card shows the text with a Copy button |
+| Let go with no text field focused | Keet copies the text and shows a card in the bottom left |
 
 Open the window from the menu bar icon (or launch Keet again) to see your history and
-change the dictation key, microphone, and settings. Your clipboard is restored after
-each paste.
+change the dictation key, microphone, and settings. If you switch apps after release or Keet can’t confirm a text field, the
+transcript stays on your clipboard. Use Command-V to paste it or Copy Again on the card.
+Ordinary pastes restore your previous clipboard.
 
 ## Privacy
 

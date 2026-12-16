@@ -8,6 +8,8 @@ public struct EnergyTracker {
     public private(set) var peakDb: Float = -140
     private var sumSquares: Float = 0
     private var filled = 0
+    private var measuredFrames = 0
+    private var lead: [Float] = []
     /// 1 dB bins from -140 to 0 dBFS, so percentiles cost the same at any length.
     private var histogram = [Int](repeating: 0, count: 141)
 
@@ -25,7 +27,13 @@ public struct EnergyTracker {
                 let db = max(-140, min(0, 20 * log10(max(rms, 1e-7))))
                 framesDb.append(db)
                 peakDb = max(peakDb, db)
-                histogram[Int((db + 140).rounded(.down))] += 1
+                // Some inputs send zeros while starting. They represent no
+                // measurement, and would make ordinary room noise look like speech.
+                if db > -120 {
+                    histogram[Int((db + 140).rounded(.down))] += 1
+                    measuredFrames += 1
+                    if lead.count < 8 { lead.append(db) }
+                }
                 sumSquares = 0
                 filled = 0
             }
@@ -40,8 +48,8 @@ public struct EnergyTracker {
     /// the first 80 ms after the key went down, which is almost always before the
     /// speaker starts talking.
     public var noiseFloorDb: Float {
-        guard framesDb.count >= 5 else { return -70 }
-        let target = Int(Float(framesDb.count - 1) * 0.15)
+        guard measuredFrames >= 5 else { return -70 }
+        let target = Int(Float(measuredFrames - 1) * 0.15)
         var seen = 0
         var percentile: Float = -70
         for (bin, n) in histogram.enumerated() {
@@ -51,9 +59,8 @@ public struct EnergyTracker {
                 break
             }
         }
-        guard framesDb.count >= 8 else { return percentile }
-        let lead = framesDb.prefix(8).sorted()
-        return min(percentile, lead[4])
+        guard lead.count == 8 else { return percentile }
+        return min(percentile, lead.sorted()[4])
     }
 
     /// Frames above this count as speech: about 9 dB over the room noise, pulled
@@ -88,7 +95,7 @@ public struct EnergyTracker {
     /// ordinary speech moves between roughly 0.3 and 0.9.
     public var meterLevel: Float {
         guard let recent = framesDb.suffix(3).max() else { return 0 }
-        let floor = max(noiseFloorDb + 6, -58)
+        let floor = min(-20, max(noiseFloorDb + 6, -58))
         let x = max(0, min(1, (recent - floor) / (-14 - floor)))
         return pow(x, 1.4)
     }
@@ -106,6 +113,20 @@ public struct TailPolicy: Sendable {
     public var maximumMs = 600
 
     public init() {}
+
+    /// Fast finish only in a quiet room with clear speech and ten consecutive
+    /// frames back near the noise floor. Keep the full margin for fricatives,
+    /// low-gain mics, clicks, and recordings where the speaker is still active.
+    public func shouldStop(elapsedMs: Int, tracker: EnergyTracker) -> Bool {
+        guard elapsedMs >= minimumMs else { return false }
+        if elapsedMs >= maximumMs { return true }
+        let quiet = tracker.trailingQuietMs
+        if shouldStop(elapsedMs: elapsedMs, trailingQuietMs: quiet) { return true }
+        guard elapsedMs >= 80, quiet >= 100 else { return false }
+        let floor = tracker.noiseFloorDb
+        return floor < -50 && tracker.peakDb - floor >= 18
+            && tracker.framesDb.suffix(10).allSatisfy { $0 <= floor + 4 }
+    }
 
     public func shouldStop(elapsedMs: Int, trailingQuietMs: Int) -> Bool {
         if elapsedMs < minimumMs { return false }

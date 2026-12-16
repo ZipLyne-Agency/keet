@@ -11,6 +11,11 @@ final class SampleStore: @unchecked Sendable {
     let capacity: Int
     private let storage: UnsafeMutablePointer<Float>
     private let written = Atomic<Int>(0)
+    // Device notifications can arrive after a rebuild. Invalidate only the
+    // original store and let the recording queue decide how to finish.
+    private let invalidated = Atomic<Bool>(false)
+    var interrupted: Bool { invalidated.load(ordering: .acquiring) }
+    func interrupt() { invalidated.store(true, ordering: .releasing) }
 
     init(capacity: Int) {
         self.capacity = capacity
@@ -57,24 +62,26 @@ final class SampleStore: @unchecked Sendable {
     var count: Int { written.load(ordering: .acquiring) }
 
     func copy(from start: Int, to end: Int) -> [Float] {
-        guard end > start else { return [] }
+        guard start >= 0, end > start, end <= count else { return [] }
         return Array(UnsafeBufferPointer(start: storage + start, count: end - start))
     }
 }
 
-/// Captures mono microphone audio with an `AVAudioSinkNode`, which receives each
+/// Captures mono audio directly or through an `AVAudioSinkNode`. Both receive each
 /// hardware IO cycle (about 10 ms) directly. An input tap would hand audio over in
 /// 100 ms or larger blocks, and whatever sits in a half-filled block at stop is lost:
 /// that is exactly where the last word of a sentence lives.
 public final class AudioRecorder: @unchecked Sendable {
     public enum RecorderError: LocalizedError {
         case noInputDevice
+        case unreadableFixture
         /// AVAudioEngine raised an exception, usually because the microphone's format
         /// changed while the graph was being built (devices coming and going as a
         /// simulator boots or a dock reconnects). Building again on the next try works.
         case engine(String)
         public var errorDescription: String? {
             switch self {
+            case .unreadableFixture: "The test audio file could not be read."
             case .noInputDevice: "No microphone is available."
             case .engine(let reason): "The audio engine refused the microphone: \(reason)"
             }
@@ -101,13 +108,17 @@ public final class AudioRecorder: @unchecked Sendable {
     /// Successful graph builds, for the headless lifecycle regression probe.
     public private(set) var engineBuildCount = 0
 
-    /// Called on an arbitrary thread when the input device changes mid-session.
-    public var onInterruption: (@Sendable () -> Void)?
+    public var interrupted: Bool { store?.interrupted == true }
 
     /// The microphone to record from, by CoreAudio UID. nil follows the system default.
     /// A device that has gone away also falls back to the system default.
     public var preferredDeviceUID: String? {
-        didSet { if preferredDeviceUID != oldValue { needsRebuild = true } }
+        didSet {
+            if preferredDeviceUID != oldValue {
+                needsRebuild = true
+                preferEngine = false
+            }
+        }
     }
 
     /// Name of the device the engine is actually built on.
@@ -131,6 +142,9 @@ public final class AudioRecorder: @unchecked Sendable {
         didSet { if voiceProcessing != oldValue { needsRebuild = true } }
     }
 
+    private var direct: DeviceCapture?
+    private var preferEngine = false
+    public var usesDeviceCapture: Bool { direct != nil }
     private var engine: AVAudioEngine?
     private var store: SampleStore?
     private var needsRebuild = true
@@ -139,11 +153,13 @@ public final class AudioRecorder: @unchecked Sendable {
 
     // Test injection: feed a file in real time instead of the microphone.
     private let testSamples: [Float]?
+    private let injecting: Bool
     private var testTimer: DispatchSourceTimer?
     private let testQueue = DispatchQueue(label: "keet.recorder.test")
 
     public init(testAudioFile: URL? = nil) {
-        if let url = testAudioFile, let loaded = try? Self.loadMono(url) {
+        injecting = testAudioFile != nil
+        if let url = testAudioFile, let loaded = try? Self.loadMono(url), !loaded.samples.isEmpty {
             testSamples = loaded.samples
             sampleRate = loaded.rate
         } else {
@@ -156,11 +172,33 @@ public final class AudioRecorder: @unchecked Sendable {
     }
 
     /// Forces the next `prepare()` to rebuild, e.g. after the system default input changed.
-    public func invalidate() { needsRebuild = true }
+    public func invalidate() {
+        needsRebuild = true
+        preferEngine = false
+    }
 
     /// Builds the engine ahead of the first key press so starting is only `start()`.
     public func prepare() throws {
-        guard testSamples == nil, needsRebuild else { return }
+        if injecting, testSamples == nil { throw RecorderError.unreadableFixture }
+        guard !injecting, needsRebuild || interrupted else { return }
+        guard !isRunning else { return }
+        let active = preferredDeviceUID.flatMap(AudioDevices.device(uid:)) ?? AudioDevices.defaultInput()
+        if !voiceProcessing, !preferEngine, let active,
+           let capture = DeviceCapture(active, dropAudio: Self.dropAudioOnNextBuild) {
+            Self.dropAudioOnNextBuild = false
+            if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+            configObserver = nil
+            engine = nil
+            direct = capture
+            sampleRate = capture.sampleRate
+            store = capture.store
+            activeDeviceName = active.name
+            activeTransport = active.transport
+            needsRebuild = false
+            engineBuildCount += 1
+            return
+        }
+        direct = nil
         try buildEngine()
     }
 
@@ -218,15 +256,13 @@ public final class AudioRecorder: @unchecked Sendable {
         if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
         configObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
-        ) { [weak self, weak engine] _ in
-            guard let self else { return }
+        ) { [weak engine] _ in
             // Choosing a specific microphone makes the engine post this about 145 ms
             // after it starts, while it keeps running and capturing normally. Only a
             // change that actually stopped the engine (a mic unplugged mid-dictation)
             // needs handling.
             guard engine?.isRunning != true else { return }
-            self.needsRebuild = true
-            if self.isRunning { self.onInterruption?() }
+            store.interrupt()
         }
 
         self.engine = engine
@@ -248,6 +284,16 @@ public final class AudioRecorder: @unchecked Sendable {
             return
         }
         try prepare()
+        if let direct {
+            if direct.start() {
+                isRunning = true
+                return
+            }
+            preferEngine = direct.formatIsCurrent
+            needsRebuild = true
+            self.direct = nil
+            try buildEngine()
+        }
         // The device's format can change while idle (another app switched its sample
         // rate, or the device re-enumerated after sleep). An engine built for the old
         // format gets no audio. Compare the hardware side: once the sink is connected,
@@ -257,7 +303,7 @@ public final class AudioRecorder: @unchecked Sendable {
             if hardware?.sampleRate != builtHardwareFormat.sampleRate
                 || hardware?.channelCount != builtHardwareFormat.channelCount {
                 needsRebuild = true
-                try prepare()
+                try buildEngine()
             }
         }
         store?.reset()
@@ -266,9 +312,10 @@ public final class AudioRecorder: @unchecked Sendable {
         } catch {
             // A stale engine (device unplugged, sample rate changed) fails here; rebuild once.
             needsRebuild = true
-            try prepare()
+            try buildEngine()
             store?.reset()
-            try Self.guarded { try engine?.start() }
+            do { try Self.guarded { try engine?.start() } }
+            catch { needsRebuild = true; throw error }
         }
         isRunning = true
     }
@@ -279,6 +326,10 @@ public final class AudioRecorder: @unchecked Sendable {
     /// the engine ends up connected with a format the device no longer has.
     /// Anything captured so far is discarded.
     public func rebuildAndRestart() throws {
+        if let direct {
+            direct.stop()
+            preferEngine = true
+        }
         try? Self.guarded { engine?.stop() }
         isRunning = false
         needsRebuild = true
@@ -291,12 +342,12 @@ public final class AudioRecorder: @unchecked Sendable {
         guard isRunning else { return [] }
         if testSamples != nil {
             testTimer?.cancel()
+            testQueue.sync {}
             testTimer = nil
+        } else if let direct {
+            direct.stop()
         } else {
             try? Self.guarded { engine?.stop() }
-            // stop() releases the engine's resources; prepare again now so the next
-            // key press only has to start it. If the device changed under it, the next
-            // press builds a fresh engine instead.
             if (try? Self.guarded { engine?.prepare() }) == nil { needsRebuild = true }
         }
         isRunning = false
@@ -323,7 +374,7 @@ public final class AudioRecorder: @unchecked Sendable {
 
     /// Whether the underlying engine is actually running (it can stop on its own
     /// when the hardware configuration changes).
-    public var engineIsRunning: Bool { engine?.isRunning ?? false }
+    public var engineIsRunning: Bool { direct?.running ?? engine?.isRunning ?? false }
 
     public func samples(from start: Int, to end: Int) -> [Float] {
         store?.copy(from: start, to: end) ?? []
