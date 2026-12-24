@@ -384,6 +384,9 @@ func runHebrew(_ args: [String]) async throws {
     t0 = now()
     try await hebrew.warmUp()
     print("warm-up (first prediction): \(ms(now() - t0))")
+    let skipped = try await hebrew.keepInMemory(ifIdleFor: .seconds(60)) == nil
+    let kept = try await hebrew.keepInMemory(ifIdleFor: .zero)
+    print("keep in memory: \(skipped ? "skipped" : "RAN") right after a run, \(kept.map { "\(Int($0 / .milliseconds(1))) ms" } ?? "SKIPPED") when due")
 
     // (file, reference) pairs; the reference is empty when there's none.
     var clips: [(URL, String)] = []

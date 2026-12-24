@@ -1,10 +1,31 @@
 import AVFoundation
+import CoreAudio
 import KeetCore
+import os
+
+private let log = Logger(subsystem: "agency.ziplyne.keet", category: "chime")
+
+/// Quick re-presses (a bouncing key switch, a false start) get one chime, not a burst.
+struct CueGate {
+    static let quiet: Duration = .milliseconds(1500)
+    private var last: ContinuousClock.Instant?
+
+    mutating func played(at now: ContinuousClock.Instant) { last = now }
+
+    /// True when a chime played moments ago. Counts from the last chime heard, so skipped
+    /// or cancelled presses can't keep a later dictation silent.
+    func suppresses(at now: ContinuousClock.Instant) -> Bool {
+        guard let last else { return false }
+        return last.duration(to: now) < Self.quiet
+    }
+}
 
 /// One cue per hold. Waking a display's speakers can block for hundreds of
 /// milliseconds. Neither the keyboard run loop nor microphone work waits on it.
 final class StartSound: @unchecked Sendable {
     private static let queue = DispatchQueue(label: "keet.chime", qos: .userInitiated)
+    /// Owned by queue.
+    nonisolated(unsafe) private static var gate = CueGate()
     private let lock = NSLock()
     private var cancelled = false
     private var isCancelled: Bool { lock.withLock { cancelled } }
@@ -15,6 +36,10 @@ final class StartSound: @unchecked Sendable {
     func prepare(volume: Float = 0.35) {
         Self.queue.async { [self] in
             guard !isCancelled else { return }
+            if Self.gate.suppresses(at: .now) {
+                log.notice("chime skipped: one just played")
+                return
+            }
             do {
                 try AudioRecorder.guarded {
                     let output = AVAudioEngine()
@@ -24,6 +49,7 @@ final class StartSound: @unchecked Sendable {
                     node.volume = volume
                     output.attach(node)
                     output.connect(node, to: output.mainMixerNode, format: Self.chime.format)
+                    Self.useLargerBuffer(output)
                     try output.start()
                 }
             } catch {
@@ -46,8 +72,9 @@ final class StartSound: @unchecked Sendable {
                     player.scheduleBuffer(Self.chime)
                     player.play()
                 }
+                Self.gate.played(at: .now)
                 completion(true)
-                Self.queue.asyncAfter(deadline: .now() + 0.2) { [self] in stopOutput() }
+                Self.queue.asyncAfter(deadline: .now() + 0.25) { [self] in stopOutput() }
             } catch {
                 stopOutput()
                 completion(false)
@@ -58,6 +85,16 @@ final class StartSound: @unchecked Sendable {
     func cancel() {
         lock.withLock { cancelled = true }
         Self.queue.async { [self] in stopOutput() }
+    }
+
+    /// The default 512 frames give each cycle 11 ms, and on an overloaded Mac Keet missed
+    /// one as a chime started. A chime can afford twice that.
+    private static func useLargerBuffer(_ output: AVAudioEngine) {
+        guard let unit = output.outputNode.audioUnit else { return }
+        var frames: UInt32 = 1024
+        let status = AudioUnitSetProperty(unit, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0,
+                                          &frames, UInt32(MemoryLayout<UInt32>.size))
+        if status != noErr { log.error("chime buffer size refused (\(status))") }
     }
 
     private func stopOutput() {

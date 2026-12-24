@@ -17,6 +17,16 @@ struct ReplayTests {
         #expect(!played)
     }
 
+    @Test func aBurstOfPressesChimesOnce() {
+        var gate = CueGate()
+        let start = ContinuousClock.now
+        #expect(!gate.suppresses(at: start))
+        gate.played(at: start)
+        #expect(gate.suppresses(at: start + .milliseconds(430)))
+        #expect(gate.suppresses(at: start + .milliseconds(1_400)))
+        #expect(!gate.suppresses(at: start + .milliseconds(1_600)))
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["KEET_SILENT_CUE_TEST"] == "1"))
     func coldOutputKeepsMainActorResponsive() async throws {
         for cancel in [false, true, false] {

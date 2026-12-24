@@ -329,7 +329,7 @@ the speakers. Keet's own pipeline was ruled out: 210 saved test clips transcribe
 for word as before.
 
 So Keet mutes the default output while you dictate (`SpeakerMute`), the way Wispr Flow's
-"mute audio while dictating" does. It mutes 160 ms after playback starts, so the 105 ms
+"mute audio while dictating" does. It mutes 200 ms after playback starts, so the 105 ms
 start chime is still heard, and unmutes the moment capture stops (release, Escape, or a
 failed start), on the same queue as the recording so a short dictation can't leave the
 speakers muted. It leaves Bluetooth output and headphones alone, since they can't leak
@@ -528,7 +528,8 @@ Keet starts preparing the speaker on a separate queue after the first microphone
 buffer. Display audio can take more than 300 ms to wake up. The indicator and the
 keyboard remain responsive during that wait. Once the key has been down for 160 ms
 and the output is ready, Keet plays a soft two-note chime, D6 then G6, about 100 ms
-long. A release or shortcut cancels a pending cue. The chime reaches the microphone, so it was tested:
+long. A release or shortcut cancels a pending cue, and a press within 1.5 s of the last
+chime stays silent, so a bouncing key gets one chime. The chime reaches the microphone, so it was tested:
 mixed into spoken clips at −30 dB, louder than the speech it preceded, it added no words
 to any transcript. It can be turned off in Settings.
 
@@ -703,6 +704,12 @@ why a long Hebrew dictation costs more than its length suggests.
 
 Keet loads the Hebrew model after the English one at launch, so English is never kept
 waiting, and runs one warm-up so the first Hebrew dictation is as fast as the rest.
+
+While a Hebrew key is set, Keet also runs the model on a second of near silence every ten
+minutes, unless it ran in the last five, and again when the key goes down after two idle
+minutes. Without that, macOS swapped the model out on a busy Mac: with 2.0 GB of Keet in
+swap, the first Hebrew dictation after about a day took 4 to 11 seconds, and the next one
+0.15. The log line `hebrew model kept in memory` gives the time of each run.
 Pressing the Hebrew key before it's ready beeps and shows a card saying how far the
 download or load has got.
 

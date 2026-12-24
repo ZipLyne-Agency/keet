@@ -52,6 +52,8 @@ final class AppController: ObservableObject {
     private var hebrewTask: Task<Void, Never>?
     private var englishTask: Task<Void, Never>?
     private var hebrewVerified = false
+    /// Keeps the Hebrew model from being swapped out between dictations.
+    private var hebrewKeepAlive: Timer?
     /// Bumped whenever Hebrew is switched, so a stale download or load can't report in.
     private var hebrewGeneration = 0
     /// The key being held right now. While one dictation key is down the other is ignored.
@@ -337,10 +339,35 @@ final class AppController: ObservableObject {
                 let ms = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
                 log.notice("hebrew model ready in \(ms) ms")
                 self.hebrewState = .ready(loadMs: ms)
+                self.startHebrewKeepAlive()
             } catch {
                 guard self.hebrewGeneration == generation else { return }
                 log.error("hebrew model failed: \(error.localizedDescription, privacy: .public)")
                 self.hebrewState = .failed(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Hebrew can go unused for a day. A short run every ten minutes costs a fraction of a
+    /// second of GPU time and keeps the model in memory.
+    private func startHebrewKeepAlive() {
+        hebrewKeepAlive?.invalidate()
+        let timer = Timer(timeInterval: 600, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.keepHebrewInMemory(ifIdleFor: .seconds(300)) }
+        }
+        timer.tolerance = 60
+        RunLoop.main.add(timer, forMode: .common)
+        hebrewKeepAlive = timer
+    }
+
+    private func keepHebrewInMemory(ifIdleFor idle: Duration) {
+        guard hebrewState.isReady else { return }
+        Task { [hebrew] in
+            do {
+                guard let took = try await hebrew.keepInMemory(ifIdleFor: idle) else { return }
+                log.notice("hebrew model kept in memory: \(Int(took / .milliseconds(1))) ms")
+            } catch {
+                log.error("hebrew keep-in-memory run failed: \(error.localizedDescription, privacy: .public)")
             }
         }
     }
@@ -356,6 +383,8 @@ final class AppController: ObservableObject {
             hebrewGeneration += 1
             hebrewTask?.cancel()
             hebrewTask = nil
+            hebrewKeepAlive?.invalidate()
+            hebrewKeepAlive = nil
             hebrew.unload()
             hebrewState = .off
         } else {
@@ -546,7 +575,7 @@ final class AppController: ObservableObject {
         // Focus unreadable: refuse only if the app in front is the one asking for secrecy.
         let refuse = password ?? (SecureInput.holderPID() == NSWorkspace.shared.frontmostApplication?.processIdentifier)
         if refuse {
-            log.notice("key down ignored: password field has focus (secure input held by \(holder, privacy: .public))")
+            log.notice("key down ignored: \(password == nil ? "focus unreadable in the app holding secure input" : "password field has focus", privacy: .public) (secure input held by \(holder, privacy: .public))")
             NSSound.beep()
         } else {
             log.notice("secure input is on (held by \(holder, privacy: .public)), cursor isn't in a password field: dictating")
@@ -624,6 +653,8 @@ final class AppController: ObservableObject {
         }
 
         phase = .listening
+        // If the model went cold anyway, it comes back while you talk, not after.
+        if language == .hebrew { keepHebrewInMemory(ifIdleFor: .seconds(120)) }
         if replay == nil { inserter.prime() }
         DispatchQueue.main.asyncAfter(deadline: .now() + pillDelay) { [weak self] in
             guard let self, self.session === current, self.heldLanguage == language else { return }
@@ -664,7 +695,7 @@ final class AppController: ObservableObject {
                     log.notice("session \(current.id): chime started after \(elapsed) ms")
                 }
                 guard mute else { return }
-                queue.asyncAfter(deadline: .now() + (played ? 0.16 : 0)) {
+                queue.asyncAfter(deadline: .now() + (played ? 0.2 : 0)) {
                     guard !current.finished, current.released == nil else { return }
                     let result = speakers.mute()
                     log.notice("session \(current.id): speakers: \(result, privacy: .public)")

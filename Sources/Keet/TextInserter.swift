@@ -130,7 +130,19 @@ final class TextInserter {
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let element = focused as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.1)
-        return Self.stringAttribute(element, kAXSubroleAttribute).map { $0 == kAXSecureTextFieldSubrole }
+        var subrole: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
+        return Self.isPasswordField(status: status, subrole: subrole as? String)
+    }
+
+    /// Password fields always carry their subrole and most ordinary fields have none, so
+    /// "no subrole" is a no. Only a failed read is unknown (nil).
+    static func isPasswordField(status: AXError, subrole: String?) -> Bool? {
+        switch status {
+        case .success: subrole == kAXSecureTextFieldSubrole
+        case .noValue, .attributeUnsupported: false
+        default: nil
+        }
     }
 
     /// Whether this focused element takes typing.

@@ -100,6 +100,11 @@ private func tailStop(_ samples: [Float], releaseMs: Int, policy: TailPolicy = T
     #expect(Transcriber.hasSignal(audio([(-70, 100)])))
 }
 
+/// The keep-in-memory timer can fire just after Hebrew is switched off.
+@Test func keepingAnUnloadedHebrewModelInMemoryDoesNothing() async throws {
+    #expect(try await HebrewTranscriber().keepInMemory(ifIdleFor: .zero) == nil)
+}
+
 @Test func loneNoiseSpikesDontHoldTheTailOpen() {
     // A quiet microphone: speech only 18 dB over the room, then a room with clicks.
     var segments: [(db: Float, ms: Int)] = [(-56, 100), (-38, 1500)]

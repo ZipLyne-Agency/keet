@@ -90,4 +90,12 @@ struct TextInserterTests {
             #expect(pill.x + size.width / 2 == frame.midX)
         }
     }
+
+    /// A plain text field in an app holding secure input used to refuse the dictation key.
+    @Test func onlyAMarkedOrUnreadableFieldCountsAsAPassword() {
+        #expect(TextInserter.isPasswordField(status: .success, subrole: "AXSecureTextField") == true)
+        #expect(TextInserter.isPasswordField(status: .success, subrole: "AXSearchField") == false)
+        #expect(TextInserter.isPasswordField(status: .noValue, subrole: nil) == false)
+        #expect(TextInserter.isPasswordField(status: .cannotComplete, subrole: nil) == nil)
+    }
 }

@@ -46,6 +46,8 @@ public final class HebrewTranscriber: @unchecked Sendable {
     /// whisper.cpp contexts aren't thread safe; every call runs here, one at a time.
     private let queue = DispatchQueue(label: "keet.hebrew", qos: .userInitiated)
     private var context: OpaquePointer?
+    /// When the model last ran, counting time asleep. Touched only on `queue`.
+    private var lastRun: ContinuousClock.Instant?
 
     public init() {
         Self.silenceLibraryLogs()
@@ -96,9 +98,25 @@ public final class HebrewTranscriber: @unchecked Sendable {
     /// The first run builds the GPU pipelines, so do it at launch rather than on the
     /// first Hebrew dictation.
     public func warmUp() async throws {
-        var noise = [Float](repeating: 0, count: Transcriber.sampleRate)
-        for i in noise.indices { noise[i] = Float.random(in: -1e-4...1e-4) }
-        _ = try await transcribe(noise, minimumSeconds: 0)
+        try await run { [self] in _ = try decode(Self.quietNoise()) }
+    }
+
+    /// Runs the model once if it's loaded and hasn't run for `idle`, so its weights stay in
+    /// memory. Left alone for most of a day on a busy Mac, macOS swaps all 1.6 GB of them
+    /// out, and the next dictation waited 4 to 11 seconds for them to come back. Returns
+    /// how long the run took, or nil if it wasn't needed.
+    public func keepInMemory(ifIdleFor idle: Duration) async throws -> Duration? {
+        try await run { [self] in
+            guard context != nil else { return nil }
+            let start = ContinuousClock.now
+            if let lastRun, lastRun.duration(to: start) < idle { return nil }
+            _ = try decode(Self.quietNoise())
+            return start.duration(to: .now)
+        }
+    }
+
+    private static func quietNoise() -> [Float] {
+        (0..<Transcriber.sampleRate).map { _ in Float.random(in: -1e-4...1e-4) }
     }
 
     // MARK: - Transcription
@@ -108,32 +126,36 @@ public final class HebrewTranscriber: @unchecked Sendable {
     public func transcribe(_ samples: [Float], minimumSeconds: Double = 0.3) async throws -> String {
         guard Double(samples.count) >= Double(Transcriber.sampleRate) * minimumSeconds,
               Transcriber.hasSignal(samples) else { return "" }
-        return try await run { [self] in
-            guard let context else { throw HebrewError.notLoaded }
-            var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
-            params.n_threads = Int32(max(1, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)))
-            params.translate = false
-            params.no_context = true
-            params.no_timestamps = true
-            params.print_special = false
-            params.print_progress = false
-            params.print_realtime = false
-            params.print_timestamps = false
-            params.suppress_blank = true
-            params.suppress_nst = true
-            params.detect_language = false
-            let status = "he".withCString { language in
-                params.language = language
-                return samples.withUnsafeBufferPointer {
-                    whisper_full(context, params, $0.baseAddress, Int32($0.count))
-                }
+        return try await run { [self] in try decode(samples) }
+    }
+
+    /// One pass of the model. Runs on `queue`.
+    private func decode(_ samples: [Float]) throws -> String {
+        guard let context else { throw HebrewError.notLoaded }
+        var params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY)
+        params.n_threads = Int32(max(1, min(8, ProcessInfo.processInfo.activeProcessorCount - 2)))
+        params.translate = false
+        params.no_context = true
+        params.no_timestamps = true
+        params.print_special = false
+        params.print_progress = false
+        params.print_realtime = false
+        params.print_timestamps = false
+        params.suppress_blank = true
+        params.suppress_nst = true
+        params.detect_language = false
+        let status = "he".withCString { language in
+            params.language = language
+            return samples.withUnsafeBufferPointer {
+                whisper_full(context, params, $0.baseAddress, Int32($0.count))
             }
-            guard status == 0 else { throw HebrewError.transcriptionFailed(Int(status)) }
-            let text = (0..<whisper_full_n_segments(context))
-                .compactMap { whisper_full_get_segment_text(context, $0).map { String(cString: $0) } }
-                .joined()
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        lastRun = .now
+        guard status == 0 else { throw HebrewError.transcriptionFailed(Int(status)) }
+        let text = (0..<whisper_full_n_segments(context))
+            .compactMap { whisper_full_get_segment_text(context, $0).map { String(cString: $0) } }
+            .joined()
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private func run<T>(_ work: @escaping () throws -> T) async throws -> T {
