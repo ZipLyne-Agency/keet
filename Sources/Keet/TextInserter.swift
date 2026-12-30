@@ -92,8 +92,13 @@ final class TextInserter {
                               secure: SecureInput.isOn && SecureInput.holderPID() == pid)
     }
 
+    /// `secure` means the app in front holds secure input. That alone doesn't mean a
+    /// password field has focus: Chromium 152 (Chrome, T3) can keep holding it after one
+    /// was used. `classify` already turns password fields away, so secure input only
+    /// decides when the focused element couldn't be read.
     static func validated(_ result: Target, expected: pid_t, frontmost: pid_t?, secure: Bool) -> Target {
-        guard frontmost == expected, !secure else { return .notEditable }
+        guard frontmost == expected else { return .notEditable }
+        if secure, result == .unknown { return .notEditable }
         return result
     }
 
@@ -130,9 +135,13 @@ final class TextInserter {
               let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
         let element = focused as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.1)
+        return Self.passwordState(of: element)
+    }
+
+    private static func passwordState(of element: AXUIElement) -> Bool? {
         var subrole: CFTypeRef?
         let status = AXUIElementCopyAttributeValue(element, kAXSubroleAttribute as CFString, &subrole)
-        return Self.isPasswordField(status: status, subrole: subrole as? String)
+        return isPasswordField(status: status, subrole: subrole as? String)
     }
 
     /// Password fields always carry their subrole and most ordinary fields have none, so
@@ -147,7 +156,11 @@ final class TextInserter {
 
     /// Whether this focused element takes typing.
     static func classify(_ element: AXUIElement, bundleID: String) -> Target {
-        if stringAttribute(element, kAXSubroleAttribute) == kAXSecureTextFieldSubrole { return .notEditable }
+        switch passwordState(of: element) {
+        case true?: return .notEditable
+        case nil: return .unknown
+        case false?: break
+        }
         let names = attributeNames(element)
         let role = stringAttribute(element, kAXRoleAttribute) ?? ""
         // Chrome, Electron apps (Orca, Codex, Cursor, Slack) and Safari tag their

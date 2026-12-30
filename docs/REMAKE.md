@@ -576,6 +576,12 @@ Keet asks Accessibility for the frontmost app's focused element and decides:
   gets a persistent clipboard copy and a card in the bottom left.
 - **If Accessibility doesn't answer**, Keet pastes and shows the card too, so the text is
   never only in a paste that went nowhere.
+- **Password fields** never get it. Keet goes by the focused element's subrole, as it does
+  for the key press. Secure input held by the app in front only matters when the focused
+  element can't be read; then the text goes to the card. Chromium 152 (Chrome, and
+  Electron apps such as T3) can keep secure input on long after a password field was
+  used, and refusing on that alone sent dictations to the card with the message box
+  focused.
 
 The web rule exists because Chromium advertises a caret and a settable value on nearly
 every element. Read-only walks of Orca's and Chrome's trees found a caret on 157 of 158

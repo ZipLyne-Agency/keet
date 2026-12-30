@@ -4,13 +4,21 @@ import Testing
 
 @MainActor
 struct TextInserterTests {
-    @Test func secureOrChangedDestinationsFallBackToTheCard() {
+    @Test func changedDestinationsFallBackToTheCard() {
         for target in [TextInserter.Target.unknown, .editable(needsLeadingSpace: true)] {
             #expect(TextInserter.validated(target, expected: 12, frontmost: 12, secure: false) == target)
             #expect(TextInserter.validated(target, expected: 12, frontmost: 13, secure: false) == .notEditable)
             #expect(TextInserter.validated(target, expected: 12, frontmost: nil, secure: false) == .notEditable)
-            #expect(TextInserter.validated(target, expected: 12, frontmost: 12, secure: true) == .notEditable)
         }
+    }
+
+    /// T3 and Chrome can hold secure input long after a password field was used. A field
+    /// already read as an ordinary text box still gets the text; an unreadable one doesn't.
+    @Test func leftoverSecureInputBlocksOnlyUnreadableFields() {
+        for target in [TextInserter.Target.editable(needsLeadingSpace: true), .editable(needsLeadingSpace: false), .notEditable] {
+            #expect(TextInserter.validated(target, expected: 12, frontmost: 12, secure: true) == target)
+        }
+        #expect(TextInserter.validated(.unknown, expected: 12, frontmost: 12, secure: true) == .notEditable)
     }
 
     @Test func quitDuringPasteRestoresClipboardImmediatelyAndOnlyOnce() {
